@@ -161,7 +161,8 @@ def load(identifier, frozen=True):
     return data
 
 
-def ranking_rows(data, partition):
+def ranking_rows(data, partition, feature_version=None):
+    from .ranking import FEATURE_VERSION, prepare_row_features
     result = []
     for c in data['cases']:
         if c['split'] != partition:
@@ -170,12 +171,19 @@ def ranking_rows(data, partition):
             relevance = approved(c, e['id'], 'relevance')
             if relevance is None:
                 continue
-            result.append({'feedback_id': c['id'] + ':' + e['id'], 'claim_id': c['snapshot']['claim_id'],
-                           'assertion_id': c['assertion_id'], 'assertion_text': c['snapshot']['assertion_text'],
-                           'evidence_id': e['id'], 'content_snippet': e['content_snippet'],
-                           'canonical_url': e['canonical_url'], 'features': json.loads(e['features']),
-                           'label': int(relevance == 'relevant')})
-    return result
+            row = {'feedback_id': c['id'] + ':' + e['id'], 'claim_id': c['snapshot']['claim_id'],
+                   'assertion_id': c['assertion_id'], 'assertion_text': c['snapshot']['assertion_text'],
+                   'evidence_id': e['id'], 'content_snippet': e['content_snippet'],
+                   'canonical_url': e['canonical_url'], 'features': json.loads(e['features']),
+                   'label': int(relevance == 'relevant')}
+            if 'publication_date' in e:
+                row['publication_date'] = e['publication_date']
+            result.append(row)
+    target_version = feature_version or FEATURE_VERSION
+    prepared = prepare_row_features(result, target_version)
+    for row in prepared:
+        row.pop('publication_date', None)
+    return prepared
 
 
 def exclude_reserved(data, db):

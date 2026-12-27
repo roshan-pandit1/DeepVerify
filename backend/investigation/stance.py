@@ -54,14 +54,25 @@ class LegacyRules:
                 'explanation': 'Lexical triage only; no semantic support or contradiction inferred.'}
 
 
-def classifier():
-    # No external model required; optional implementations must implement the protocol.
-    name = os.getenv('STANCE_CLASSIFIER', 'guarded-rules')
-    if name == 'legacy':
+def classifier(name=None):
+    # No external model required by default; local-nli-v1 fails strictly if model files are missing.
+    raw = name if name is not None else os.getenv('STANCE_CLASSIFIER', 'guarded-rules')
+    selected = raw.strip()
+    if selected == 'guarded-rules':
+        return GuardedRules()
+    if selected == 'legacy':
         return LegacyRules()
-    if name != 'guarded-rules':
-        raise ValueError('Unknown STANCE_CLASSIFIER. Configure guarded-rules or legacy.')
-    return GuardedRules()
+    if selected == 'local-nli-v1':
+        from .onnx_stance import load_onnx_stance_classifier
+        return load_onnx_stance_classifier()
+    from .onnx_stance import StanceModelError
+    raise StanceModelError(
+        f"Unknown STANCE_CLASSIFIER '{selected}'. Configure 'guarded-rules', 'legacy', or 'local-nli-v1'."
+    )
+
+
+def validate_classifier():
+    return classifier()
 
 
 def classify(assertion, passage):

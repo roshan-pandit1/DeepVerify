@@ -14,8 +14,10 @@ from pydantic import BaseModel, Field, field_validator
 from .runtime import validate_storage
 from .extraction import extract, metadata
 from .ingestion import fetch_article
-from .memory import related, LexicalMemory
+from .memory import LexicalMemory, index_investigation, provider as memory_provider, related, validate_provider
+from .ranking import probe_features
 from .review import effective_stance, review
+from .stance import validate_classifier
 from .store import connect, migrate, now, uid, rows, audit
 
 
@@ -23,6 +25,8 @@ from .store import connect, migrate, now, uid, rows, audit
 async def lifespan(app):
     validate_storage()
     controls.validate_boundary()
+    validate_provider()
+    validate_classifier()
     migrate()
     controls.initialize()
     yield
@@ -110,11 +114,13 @@ def create(body: Submission):
             raise ValueError('Extracted assertions exceed the configured workspace input limits.')
     except (ValueError, OSError) as exc:
         raise HTTPException(422, str(exc)) from exc
+    embedder = memory_provider()
     claim_id = uid()
     with connect() as db:
         db.execute('INSERT INTO claims VALUES (?,?,?,?,?,?,?)', (claim_id, body.text, body.input_type.upper(), text, 'EXTRACTED', now(), now()))
-        db.execute('INSERT INTO investigations VALUES (?,?,?,?,?,?,?)', (claim_id, 'draft', body.provider, None, LexicalMemory.version, text, now()))
+        db.execute('INSERT INTO investigations VALUES (?,?,?,?,?,?,?)', (claim_id, 'draft', body.provider, None, embedder.version, text, now()))
         add_assertions(db, claim_id, assertions)
+        index_investigation(db, claim_id, embedder)
         audit(db, claim_id, 'extraction', 'Rule-based assertion candidates. Entities/dates/locations are heuristic; edit and split compound claims before retrieval.')
     return detail(claim_id)
 
@@ -150,6 +156,7 @@ def detail(claim_id: str):
 
 @app.put('/api/investigations/{claim_id}/assertions')
 def edit(claim_id: str, body: Edits):
+    embedder = memory_provider()
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
         limits = controls.policy(db)
@@ -160,7 +167,8 @@ def edit(claim_id: str, body: Edits):
         db.execute('DELETE FROM assertion_details WHERE assertion_id IN (SELECT id FROM assertions WHERE claim_id=?)', (claim_id,))
         db.execute('DELETE FROM assertions WHERE claim_id=?', (claim_id,))
         add_assertions(db, claim_id, body.assertions)
-        db.execute('UPDATE investigations SET memory_text=? WHERE claim_id=?', (' '.join(body.assertions), claim_id))
+        db.execute('UPDATE investigations SET memory_version=?, memory_text=? WHERE claim_id=?', (embedder.version, ' '.join(body.assertions), claim_id))
+        index_investigation(db, claim_id, embedder)
         audit(db, claim_id, 'assertions edited', f'{len(body.assertions)} editable assertion candidates saved.')
     return detail(claim_id)
 
@@ -220,13 +228,14 @@ def approve(feedback_id: str, body: Review, administrator=Depends(admin)):
 def learning():
     from .training import eligible_data
     from .ranking import score
+    embedder = memory_provider()
     with connect() as db:
         active = db.execute('SELECT model_id FROM active_ranker WHERE singleton=1').fetchone()['model_id']
-        effective = score([0, 0, 0, 1, 1], active)[1]
+        effective = score(probe_features(active), active)[1]
         count = len(eligible_data(db))
         return {'active_ranker': active, 'effective_ranker': effective, 'approved_live_examples': count,
                 'status': 'collecting reviewed feedback' if effective.startswith('baseline-v1') else 'reviewed candidate active',
-                'memory': LexicalMemory.version, 'training': 'Batch only; searches update memory, not model weights.'}
+                'memory': embedder.version, 'training': 'Batch only; searches update memory, not model weights.'}
 
 
 @app.get('/api/admin/evaluations', dependencies=[Depends(admin)])

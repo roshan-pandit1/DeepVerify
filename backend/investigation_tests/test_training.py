@@ -12,6 +12,9 @@ from investigation.store import connect, migrate
 def dataset(tmp_path, monkeypatch):
     monkeypatch.setenv('INVESTIGATION_DB', str(tmp_path / 'training.db'))
     monkeypatch.setenv('INVESTIGATION_ARTIFACTS', str(tmp_path / 'artifacts'))
+    monkeypatch.delenv('EMBEDDING_PROVIDER', raising=False)
+    monkeypatch.delenv('EMBEDDING_MODEL_DIR', raising=False)
+    monkeypatch.delenv('RERANKER_FEATURE_VERSION', raising=False)
     migrate()
     data = []
     for group in range(12):

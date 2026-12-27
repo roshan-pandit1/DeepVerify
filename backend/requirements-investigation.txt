@@ -3,5 +3,8 @@ uvicorn==0.32.1
 httpx==0.28.1
 beautifulsoup4==4.13.4
 scikit-learn==1.6.1
+numpy==2.0.2
+onnxruntime==1.19.2
+tokenizers==0.22.2
 python-dotenv==1.0.1
 pytest==8.3.5

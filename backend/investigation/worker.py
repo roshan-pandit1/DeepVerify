@@ -5,9 +5,10 @@ import time
 import os
 
 from . import retrieval, sources, budgets, diagnostics, controls
-from .ranking import features, score
+from .memory import index_investigation, provider as memory_provider, validate_provider
+from .ranking import active_feature_version, extract_features, features, score
 from .review import update_assessments
-from .stance import classifier
+from .stance import classifier, validate_classifier
 from .store import connect, migrate, now, uid, rows, audit
 
 LEASE_SECONDS = 120
@@ -37,6 +38,8 @@ def owned(db, claim_id, owner):
 
 
 def run_once(run_id=None):
+    embedder = memory_provider()
+    stance_model = classifier()
     with connect() as db:
         db.execute('INSERT OR REPLACE INTO worker_observations VALUES (?,?,?)', (str(os.getpid()), now(), 'worker iteration observed; not proof of continuous liveness'))
     job = reserve(run_id)
@@ -112,9 +115,16 @@ def run_once(run_id=None):
                             return True
                         active = db.execute('SELECT model_id FROM active_ranker WHERE singleton=1').fetchone()['model_id']
                         evidence_id = uid()
-                        x = features(assertion['assertion_text'], enriched['passage'], enriched['publication_date'])
+                        feat_version = active_feature_version(active)
+                        x = extract_features(
+                            assertion['assertion_text'],
+                            enriched['passage'],
+                            enriched['publication_date'],
+                            feat_version,
+                            embedder=embedder,
+                        )
                         rank, ranker = score(x, active)
-                        classification = classifier().classify(assertion['assertion_text'], enriched['passage'], enriched['context'])
+                        classification = stance_model.classify(assertion['assertion_text'], enriched['passage'], enriched['context'])
                         db.execute('INSERT INTO evidence_items VALUES (?,?,?,?,?,?,?,?)',
                                    (evidence_id, assertion['id'], enriched['title'], enriched['url'], enriched['passage'], 'NEUTRAL', 0.0, now()))
                         db.execute('INSERT INTO evidence_details VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -159,12 +169,15 @@ def run_once(run_id=None):
         failures = db.execute("SELECT COUNT(*) FROM assertions a WHERE claim_id=? AND NOT EXISTS (SELECT 1 FROM searches s WHERE s.assertion_id=a.id AND s.state='complete')", (claim_id,)).fetchone()[0]
         stage = 'partial' if failures else 'complete'
         error = 'Some searches are unavailable or failed. Inspect search audit, configure the provider, then retry.' if failures else None
-        db.execute('UPDATE investigations SET stage=?, error=?, memory_text=? WHERE claim_id=?', (stage, error, ' '.join(a['assertion_text'] for a in assertions), claim_id))
+        memory_text = ' '.join(a['assertion_text'] for a in assertions)
+        db.execute('UPDATE investigations SET stage=?, error=?, memory_version=?, memory_text=? WHERE claim_id=?',
+                   (stage, error, embedder.version, memory_text, claim_id))
+        index_investigation(db, claim_id, embedder)
         db.execute("UPDATE claims SET status='COMPLETED', updated_at=? WHERE id=?", (now(), claim_id))
         db.execute("UPDATE investigation_jobs SET state='done', lease_until=0 WHERE claim_id=?", (claim_id,))
         update_assessments(db, claim_id)
         audit(db, claim_id, 'assessment', 'Assertion-level sufficiency assessed separately from relevance ranking and source stance.')
-        audit(db, claim_id, 'memory updated', 'lexical-jaccard-v1; stored assertions, searches, evidence and assessments. No model training.')
+        audit(db, claim_id, 'memory updated', f'{embedder.version}; stored assertions, searches, evidence and assessments. No model training.')
     return True
 
 
@@ -175,6 +188,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     from .runtime import validate_storage
     validate_storage()
+    validate_provider()
+    validate_classifier()
     migrate()
     controls.initialize()
     if args.once:

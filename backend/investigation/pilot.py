@@ -14,7 +14,9 @@ from pathlib import Path
 import httpx
 
 from . import datasets, evaluation, training, independent_review, budgets, sources
-from .ranking import score
+from .memory import index_investigation, provider as memory_provider
+from .ranking import probe_features, score
+from .stance import validate_classifier
 from .reporting import redact, save
 from .store import connect, migrate, rows, now, uid
 
@@ -68,7 +70,7 @@ def readiness(initialize=False, api_url=None, frontend_url=None):
         with connect() as db:
             has_migrations = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='investigation_migrations'").fetchone()
             result['database']['migrations'] = [r[0] for r in db.execute('SELECT version FROM investigation_migrations ORDER BY version')] if has_migrations else []
-            if 5 not in result['database']['migrations']:
+            if 6 not in result['database']['migrations']:
                 result['database']['initialized'] = False
                 result['database']['status'] = 'migration required; run readiness --initialize'
                 return redact(result)
@@ -78,7 +80,7 @@ def readiness(initialize=False, api_url=None, frontend_url=None):
             result['approved_evaluation_labels'] = rows(db, "SELECT dimension,COUNT(*) AS count FROM evaluation_labels WHERE status='approved' GROUP BY dimension")
             active = db.execute('SELECT model_id FROM active_ranker').fetchone()[0]
             result['active_model'] = active
-            result['effective_model'] = score([0, 0, 0, 1, 1], active)[1]
+            result['effective_model'] = score(probe_features(active), active)[1]
             result['worker_last_observation'] = rows(db, 'SELECT observed_at,mode FROM worker_observations ORDER BY observed_at DESC LIMIT 1')
             result['job_counts'] = rows(db, 'SELECT state,COUNT(*) AS count FROM investigation_jobs GROUP BY state')
             ids = [r[0] for r in db.execute('SELECT id FROM evaluation_datasets')]
@@ -166,6 +168,8 @@ def start_run(kind, spec, token, execute=False, max_searches=4, per_query_source
         raise ValueError('Requested searches exceed the declared cost cap; lower the batch size')
     # Prepared in one transaction; a concurrently running worker cannot acquire unbounded jobs.
     from .api import add_assertions
+    embedder = memory_provider()
+    validate_classifier()
     run_id = uid()
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -176,8 +180,9 @@ def start_run(kind, spec, token, execute=False, max_searches=4, per_query_source
         for p in plans:
             claim_id = uid()
             db.execute('INSERT INTO claims VALUES (?,?,?,?,?,?,?)', (claim_id, p['assertion'], 'TEXT', p['assertion'], 'EXTRACTED', now(), now()))
-            db.execute('INSERT INTO investigations VALUES (?,?,?,?,?,?,?)', (claim_id, 'queued', 'serpapi', None, 'lexical-jaccard-v1', p['assertion'], now()))
+            db.execute('INSERT INTO investigations VALUES (?,?,?,?,?,?,?)', (claim_id, 'queued', 'serpapi', None, embedder.version, p['assertion'], now()))
             add_assertions(db, claim_id, [p['assertion']])
+            index_investigation(db, claim_id, embedder)
             db.execute('INSERT INTO pilot_jobs VALUES (?,?,?,?,?)', (claim_id, run_id, json.dumps(p), per_query_sources, None))
             db.execute("INSERT INTO investigation_jobs(claim_id,state) VALUES (?,'queued')", (claim_id,))
     if kind == 'live-validation':

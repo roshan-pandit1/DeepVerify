@@ -40,6 +40,7 @@ ehthumbs.db
 Thumbs.db
 .agents/
 .venv/
+.venv-train/
 .pytest_cache/
 backend/investigation-data/
 investigation-data/
