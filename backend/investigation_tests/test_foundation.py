@@ -32,6 +32,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv('INVESTIGATION_ARTIFACTS', str(tmp_path / 'artifacts'))
     monkeypatch.setenv('INVESTIGATION_ADMIN_TOKEN', 'test-administrator-token-at-least-24')
     monkeypatch.delenv('SERPAPI_API_KEY', raising=False)
+    monkeypatch.delenv('INVESTIGATION_DEFAULT_PROVIDER', raising=False)
     monkeypatch.delenv('EMBEDDING_PROVIDER', raising=False)
     monkeypatch.delenv('EMBEDDING_MODEL_DIR', raising=False)
     monkeypatch.delenv('RERANKER_FEATURE_VERSION', raising=False)

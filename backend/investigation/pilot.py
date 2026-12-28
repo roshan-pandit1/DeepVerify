@@ -13,7 +13,7 @@ from pathlib import Path
 
 import httpx
 
-from . import datasets, evaluation, training, independent_review, budgets, sources
+from . import datasets, evaluation, training, independent_review, budgets, sources, retrieval
 from .memory import index_investigation, provider as memory_provider
 from .ranking import probe_features, score
 from .stance import validate_classifier
@@ -62,15 +62,28 @@ def readiness(initialize=False, api_url=None, frontend_url=None):
     existed = storage_path('INVESTIGATION_DB', 'deepfake.db').is_file()
     if initialize:
         migrate()
-    result = {'report_version': SPEC_VERSION, 'created_at': now(), 'credentials': credentials(),
+    creds = credentials()
+    active_default = retrieval.default_provider()
+    if active_default == 'duckduckgo':
+        provider_status = (
+            'keyless duckduckgo active (wikipedia fallback); serpapi also configured'
+            if creds['serpapi']
+            else 'keyless duckduckgo active (wikipedia fallback); no API key required'
+        )
+    elif active_default == 'serpapi':
+        provider_status = 'configured, live validation not implied' if creds['serpapi'] else 'blocked: SERPAPI_API_KEY missing'
+    else:
+        provider_status = 'offline fixtures active'
+    result = {'report_version': SPEC_VERSION, 'created_at': now(), 'credentials': creds,
+              'default_provider': active_default,
               'database': {'existed_before': existed, 'initialized': existed or initialize},
-              'provider_status': 'configured, live validation not implied' if credentials()['serpapi'] else 'blocked: SERPAPI_API_KEY missing',
+              'provider_status': provider_status,
               'reviewed_accuracy': 'not measured', 'services': {}}
     if existed or initialize:
         with connect() as db:
             has_migrations = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='investigation_migrations'").fetchone()
             result['database']['migrations'] = [r[0] for r in db.execute('SELECT version FROM investigation_migrations ORDER BY version')] if has_migrations else []
-            if 6 not in result['database']['migrations']:
+            if 7 not in result['database']['migrations']:
                 result['database']['initialized'] = False
                 result['database']['status'] = 'migration required; run readiness --initialize'
                 return redact(result)

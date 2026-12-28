@@ -266,7 +266,7 @@ def test_migration_six_idempotency_version_filtering_and_offline_live_isolation(
     migrate()
     migrate()
     with connect() as db:
-        assert {r[0] for r in db.execute('SELECT version FROM investigation_migrations')} == {1, 2, 3, 4, 5, 6}
+        assert {r[0] for r in db.execute('SELECT version FROM investigation_migrations')} == {1, 2, 3, 4, 5, 6, 7}
         assert db.execute('SELECT * FROM claims ORDER BY rowid').fetchall() == before_claims
         assert db.execute('SELECT * FROM investigations ORDER BY rowid').fetchall() == before_investigations
 

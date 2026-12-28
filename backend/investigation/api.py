@@ -2,13 +2,15 @@ import hmac
 import json
 import os
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Literal, Optional
 
-from fastapi import FastAPI, Depends, Header, HTTPException
+import anyio
+from fastapi import Body, FastAPI, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from . import controls
+from fastapi.responses import JSONResponse, Response
+from . import controls, retrieval
 from .boundary import WorkspaceBoundary
+from .export import export_filename, render_json_report, render_markdown_report, render_pdf_report
 from pydantic import BaseModel, Field, field_validator
 
 from .runtime import validate_storage
@@ -17,8 +19,9 @@ from .ingestion import fetch_article
 from .memory import LexicalMemory, index_investigation, provider as memory_provider, related, validate_provider
 from .ranking import probe_features
 from .review import effective_stance, review
-from .stance import validate_classifier
+from .stance import classifier as stance_classifier, validate_classifier
 from .store import connect, migrate, now, uid, rows, audit
+from .video_transcribe import extract_transcript_assertions, transcribe_uploaded_media
 
 
 @asynccontextmanager
@@ -34,7 +37,8 @@ async def lifespan(app):
 
 app = FastAPI(title='DeepVerify Investigation API', lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=[os.getenv('FRONTEND_URL', 'http://localhost:3000')],
-                   allow_methods=['GET', 'POST', 'PUT'], allow_headers=['Content-Type', 'Authorization'])
+                   allow_methods=['GET', 'POST', 'PUT'], allow_headers=['Content-Type', 'Authorization'],
+                   expose_headers=['Content-Disposition'])
 app.add_middleware(WorkspaceBoundary)
 
 
@@ -50,10 +54,18 @@ def admin(authorization: str = Header(default='')):
     return 'token-administrator'
 
 
+ProviderChoice = Literal['duckduckgo', 'serpapi', 'offline']
+LiveProviderChoice = Literal['duckduckgo', 'serpapi']
+
+
+class RunOptions(BaseModel):
+    provider: Optional[LiveProviderChoice] = None
+
+
 class Submission(BaseModel):
     text: str = Field(min_length=5, max_length=12000)
     input_type: Literal['text', 'url'] = 'text'
-    provider: Literal['serpapi', 'offline'] = 'serpapi'
+    provider: Optional[ProviderChoice] = None
 
     @field_validator('text')
     @classmethod
@@ -114,15 +126,116 @@ def create(body: Submission):
             raise ValueError('Extracted assertions exceed the configured workspace input limits.')
     except (ValueError, OSError) as exc:
         raise HTTPException(422, str(exc)) from exc
+    selected_provider = body.provider or retrieval.default_provider()
     embedder = memory_provider()
     claim_id = uid()
     with connect() as db:
         db.execute('INSERT INTO claims VALUES (?,?,?,?,?,?,?)', (claim_id, body.text, body.input_type.upper(), text, 'EXTRACTED', now(), now()))
-        db.execute('INSERT INTO investigations VALUES (?,?,?,?,?,?,?)', (claim_id, 'draft', body.provider, None, embedder.version, text, now()))
+        db.execute('INSERT INTO investigations VALUES (?,?,?,?,?,?,?)', (claim_id, 'draft', selected_provider, None, embedder.version, text, now()))
         add_assertions(db, claim_id, assertions)
         index_investigation(db, claim_id, embedder)
         audit(db, claim_id, 'extraction', 'Rule-based assertion candidates. Entities/dates/locations are heuristic; edit and split compound claims before retrieval.')
     return detail(claim_id)
+
+
+def _build_transcript_meta(source: dict) -> dict:
+    return {
+        'task': source.get('task') or 'transcribe',
+        'language': source.get('language'),
+        'language_probability': source.get('language_probability'),
+        'avg_logprob': source.get('avg_logprob'),
+        'no_speech_prob': source.get('no_speech_prob'),
+        'low_confidence': bool(source.get('low_confidence', False)),
+        'quality_note': source.get('quality_note'),
+    }
+
+
+@app.post('/api/investigations/video', status_code=201)
+async def create_from_video(
+    file: UploadFile = File(...),
+    provider: Optional[ProviderChoice] = Form(default=None),
+    language: Optional[str] = Form(default=None),
+    task: Optional[str] = Form(default=None),
+):
+    selected_provider = provider or retrieval.default_provider()
+    limits = await anyio.to_thread.run_sync(controls.admit_submission)
+    embedder = await anyio.to_thread.run_sync(memory_provider)
+    transcription = await transcribe_uploaded_media(
+        file,
+        max_claim_chars=limits['claim_chars'],
+        language=language,
+        task=task,
+    )
+    text = transcription['text']
+    try:
+        assertions = extract_transcript_assertions(
+            text,
+            segments=transcription.get('segments'),
+            max_assertions=limits['assertions'],
+            max_assertion_chars=limits['assertion_chars'],
+        )
+        if len(text) > limits['claim_chars'] or len(assertions) > limits['assertions'] or any(
+            len(x) > limits['assertion_chars'] for x in assertions
+        ):
+            raise ValueError('Extracted assertions exceed the configured workspace input limits.')
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    def _persist_video_investigation():
+        claim_id = uid()
+        forensics = transcription.get('forensics')
+        with connect() as db:
+            db.execute(
+                'INSERT INTO claims VALUES (?,?,?,?,?,?,?)',
+                (claim_id, transcription['filename'], 'VIDEO', text, 'EXTRACTED', now(), now()),
+            )
+            db.execute(
+                'INSERT INTO investigations VALUES (?,?,?,?,?,?,?)',
+                (claim_id, 'draft', selected_provider, None, embedder.version, text, now()),
+            )
+            if isinstance(forensics, dict):
+                db.execute(
+                    'INSERT OR REPLACE INTO media_forensics VALUES (?,?,?,?)',
+                    (claim_id, forensics.get('overall_risk', 'inconclusive'), json.dumps(forensics, sort_keys=True), now()),
+                )
+            transcript_meta = _build_transcript_meta(transcription)
+            db.execute(
+                'INSERT OR REPLACE INTO media_transcripts(claim_id, duration_seconds, segments_json, created_at, metadata_json) VALUES (?,?,?,?,?)',
+                (
+                    claim_id,
+                    float(transcription.get('duration_seconds') or 0.0),
+                    json.dumps(transcription.get('segments') or []),
+                    now(),
+                    json.dumps(transcript_meta, sort_keys=True),
+                ),
+            )
+            add_assertions(db, claim_id, assertions)
+            index_investigation(db, claim_id, embedder)
+            audit(
+                db,
+                claim_id,
+                'video transcription',
+                f"Local audio transcription ({transcription['filename']}, "
+                f"task={transcript_meta['task']}, lang={transcript_meta['language'] or 'auto'}, "
+                f"{transcription['duration_seconds']:.1f}s, {len(transcription['segments'])} segment(s)).",
+            )
+            if isinstance(forensics, dict):
+                audit(
+                    db,
+                    claim_id,
+                    'media forensics',
+                    f"Local media forensics completed (risk={forensics.get('overall_risk', 'inconclusive')}, "
+                    f"sampled_frames={forensics.get('metadata', {}).get('sampled_frames', 0)}).",
+                )
+            audit(
+                db,
+                claim_id,
+                'extraction',
+                'Rule-based assertion candidates from local media transcript. Edit and split compound claims before retrieval.',
+            )
+        return detail(claim_id)
+
+    return await anyio.to_thread.run_sync(_persist_video_investigation)
 
 
 @app.get('/api/investigations')
@@ -135,6 +248,36 @@ def history():
 def detail(claim_id: str):
     with connect() as db:
         item = dict(require(db, claim_id))
+        claim_row = db.execute('SELECT input_type, normalized_text, raw_input FROM claims WHERE id=?', (claim_id,)).fetchone()
+        if claim_row:
+            item['input_type'] = claim_row['input_type']
+            item['raw_input'] = claim_row['raw_input']
+            if claim_row['input_type'] == 'URL':
+                item['source_url'] = claim_row['raw_input']
+            elif claim_row['input_type'] == 'VIDEO':
+                item['media_filename'] = claim_row['raw_input']
+                item['transcript'] = claim_row['normalized_text'] or item['memory_text']
+        transcript_row = db.execute(
+            'SELECT duration_seconds, segments_json, metadata_json FROM media_transcripts WHERE claim_id=?',
+            (claim_id,),
+        ).fetchone()
+        if transcript_row:
+            item['duration_seconds'] = transcript_row['duration_seconds']
+            item['segments'] = json.loads(transcript_row['segments_json'])
+            raw_tmeta = transcript_row['metadata_json']
+            if raw_tmeta:
+                try:
+                    tmeta = json.loads(raw_tmeta)
+                    if isinstance(tmeta, dict):
+                        normalized_meta = _build_transcript_meta(tmeta)
+                        item['transcript_quality'] = normalized_meta
+                        for key, val in normalized_meta.items():
+                            item[key] = val
+                except ValueError:
+                    pass
+        forensics_row = db.execute('SELECT report_json FROM media_forensics WHERE claim_id=?', (claim_id,)).fetchone()
+        if forensics_row:
+            item['forensics'] = json.loads(forensics_row['report_json'])
         item['assertions'] = rows(db, 'SELECT a.*, d.* FROM assertions a JOIN assertion_details d ON a.id=d.assertion_id WHERE claim_id=? ORDER BY a.rowid', (claim_id,))
         for assertion in item['assertions']:
             assertion['evidence'] = rows(db, 'SELECT e.*, d.* FROM evidence_items e JOIN evidence_details d ON e.id=d.evidence_id WHERE assertion_id=? ORDER BY d.relevance DESC, e.id', (assertion['id'],))
@@ -152,6 +295,41 @@ def detail(claim_id: str):
         item['related'] = related(db, claim_id)
         item['job'] = dict(r) if (r := db.execute('SELECT state, lease_until, attempts FROM investigation_jobs WHERE claim_id=?', (claim_id,)).fetchone()) else None
         return item
+
+
+@app.get('/api/investigations/{claim_id}/export')
+def export_investigation(
+    claim_id: str,
+    format: Literal['markdown', 'json', 'pdf'] = Query(default='markdown'),
+):
+    from .ranking import score
+    hydrated = detail(claim_id)
+    embedder = memory_provider()
+    stance_model = stance_classifier()
+    with connect() as db:
+        active_row = db.execute('SELECT model_id FROM active_ranker WHERE singleton=1').fetchone()
+        active_id = active_row['model_id'] if active_row else 'baseline-v1'
+    effective_ranker = score(probe_features(active_id), active_id)[1]
+    model_kwargs = {
+        'embedding_model': hydrated.get('memory_version') or embedder.version,
+        'stance_model': stance_model.version,
+        'ranker_model': effective_ranker,
+    }
+    if format == 'json':
+        content = render_json_report(hydrated, **model_kwargs)
+        media_type = 'application/json'
+    elif format == 'pdf':
+        content = render_pdf_report(hydrated, **model_kwargs)
+        media_type = 'application/pdf'
+    else:
+        content = render_markdown_report(hydrated, **model_kwargs)
+        media_type = 'text/markdown; charset=utf-8'
+    filename = export_filename(claim_id, format)
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )
 
 
 @app.put('/api/investigations/{claim_id}/assertions')
@@ -174,17 +352,31 @@ def edit(claim_id: str, body: Edits):
 
 
 @app.post('/api/investigations/{claim_id}/run')
-def run(claim_id: str):
+def run(claim_id: str, body: Optional[RunOptions] = Body(default=None)):
+    override_provider = body.provider if body is not None else None
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        if require(db, claim_id)['stage'] not in ('draft', 'partial'):
+        inv = require(db, claim_id)
+        if inv['stage'] not in ('draft', 'partial'):
             raise HTTPException(409, 'Already queued or completed. Create a new investigation to refresh completed research.')
+        if override_provider and inv['provider'] == 'offline':
+            raise HTTPException(409, 'Offline fixture investigations cannot be switched to a live search provider.')
+        effective_provider = override_provider or inv['provider']
         controls.queue_capacity(db)
-        if require(db, claim_id)['provider'] == 'serpapi':
-            controls.check_external(db, 'search', controls.search_cost(db, claim_id))
+        if effective_provider != 'offline':
+            controls.check_external(db, 'search', controls.provider_search_cost(db, effective_provider, claim_id))
+        if override_provider and override_provider != inv['provider']:
+            db.execute('UPDATE investigations SET provider=?, error=NULL WHERE claim_id=?', (effective_provider, claim_id))
+            db.execute('UPDATE memory_embeddings SET provider=? WHERE claim_id=?', (effective_provider, claim_id))
+            audit(
+                db,
+                claim_id,
+                'provider updated',
+                f"Search provider switched from {inv['provider']} to {effective_provider}; historical search audit preserved.",
+            )
         db.execute("INSERT INTO investigation_jobs(claim_id,state) VALUES (?,'queued') ON CONFLICT(claim_id) DO UPDATE SET state='queued', owner=NULL, lease_until=0", (claim_id,))
         db.execute("UPDATE investigations SET stage='queued', error=NULL WHERE claim_id=?", (claim_id,))
-        audit(db, claim_id, 'queued', 'Waiting for the separate investigation worker.')
+        audit(db, claim_id, 'queued', f'Waiting for the separate investigation worker ({effective_provider}).')
     return detail(claim_id)
 
 
@@ -229,13 +421,16 @@ def learning():
     from .training import eligible_data
     from .ranking import score
     embedder = memory_provider()
+    stance_model = stance_classifier()
     with connect() as db:
         active = db.execute('SELECT model_id FROM active_ranker WHERE singleton=1').fetchone()['model_id']
         effective = score(probe_features(active), active)[1]
         count = len(eligible_data(db))
         return {'active_ranker': active, 'effective_ranker': effective, 'approved_live_examples': count,
                 'status': 'collecting reviewed feedback' if effective.startswith('baseline-v1') else 'reviewed candidate active',
-                'memory': embedder.version, 'training': 'Batch only; searches update memory, not model weights.'}
+                'memory': embedder.version, 'stance': stance_model.version,
+                'default_provider': retrieval.default_provider(),
+                'training': 'Batch only; searches update memory, not model weights.'}
 
 
 @app.get('/api/admin/evaluations', dependencies=[Depends(admin)])

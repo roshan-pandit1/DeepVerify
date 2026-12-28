@@ -8,7 +8,7 @@ from . import retrieval, sources, budgets, diagnostics, controls
 from .memory import index_investigation, provider as memory_provider, validate_provider
 from .ranking import active_feature_version, extract_features, features, score
 from .review import update_assessments
-from .stance import classifier, validate_classifier
+from .stance import classifier, gate_stance_by_relevance, validate_classifier
 from .store import connect, migrate, now, uid, rows, audit
 
 LEASE_SECONDS = 120
@@ -125,6 +125,15 @@ def run_once(run_id=None):
                         )
                         rank, ranker = score(x, active)
                         classification = stance_model.classify(assertion['assertion_text'], enriched['passage'], enriched['context'])
+                        has_sem = len(x) >= 6 and x[5] == 0.0
+                        classification = gate_stance_by_relevance(
+                            assertion['assertion_text'],
+                            enriched['passage'],
+                            classification,
+                            lexical_overlap=x[0],
+                            semantic_similarity=x[4] if has_sem else None,
+                            has_semantic=has_sem,
+                        )
                         db.execute('INSERT INTO evidence_items VALUES (?,?,?,?,?,?,?,?)',
                                    (evidence_id, assertion['id'], enriched['title'], enriched['url'], enriched['passage'], 'NEUTRAL', 0.0, now()))
                         db.execute('INSERT INTO evidence_details VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',

@@ -3,8 +3,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import InvestigationWorkspace from "../src/components/InvestigationWorkspace";
 import type { Investigation } from "../src/lib/investigation-api";
 
-const { api } = vi.hoisted(() => ({ api: vi.fn() }));
-vi.mock("../src/lib/investigation-api", () => ({ api }));
+const { api, createVideoInvestigation, downloadInvestigationReport } = vi.hoisted(() => ({
+  api: vi.fn(),
+  createVideoInvestigation: vi.fn(),
+  downloadInvestigationReport: vi.fn(),
+}));
+vi.mock("../src/lib/investigation-api", () => ({
+  api,
+  createVideoInvestigation,
+  downloadInvestigationReport,
+}));
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -13,16 +21,40 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 function report(id: string, stage = "complete"): Investigation {
-  return { claim_id: id, stage, provider: "offline", memory_text: `Claim ${id}`, created_at: "2026-01-01",
-    error: null, assertions: [], searches: [], audit: [], related: [], job: null };
+  return {
+    claim_id: id,
+    stage,
+    provider: "duckduckgo",
+    memory_text: `Claim ${id}`,
+    created_at: "2026-01-01T00:00:00Z",
+    error: null,
+    assertions: [],
+    searches: [],
+    audit: [],
+    related: [],
+    job: null,
+  };
 }
 
 beforeEach(() => {
   window.history.replaceState(null, "", "/");
   api.mockReset();
+  createVideoInvestigation.mockReset();
+  downloadInvestigationReport.mockReset();
   api.mockImplementation((path: string) => {
     if (path === "/investigations") return Promise.resolve([report("A"), report("B")]);
-    if (path === "/learning") return Promise.resolve({ status: "collecting", approved_live_examples: 0 });
+    if (path === "/learning") {
+      return Promise.resolve({
+        status: "collecting reviewed feedback",
+        active_ranker: "baseline-v1",
+        effective_ranker: "baseline-v1",
+        approved_live_examples: 0,
+        memory: "local-onnx-v1",
+        stance: "local-nli-v1",
+        default_provider: "duckduckgo",
+        training: "Batch only",
+      });
+    }
     throw new Error(`Unexpected path ${path}`);
   });
 });
@@ -110,9 +142,483 @@ describe("investigation navigation", () => {
   });
 });
 
+describe("production workspace defaults and clean UI", () => {
+  it("defaults to Claim / Text and live search, displays active ONNX model pills, and omits dev/demo banners", async () => {
+    await open();
+    const claimTab = screen.getByRole("tab", { name: "Claim / Text" });
+    const urlTab = screen.getByRole("tab", { name: "Article URL" });
+    expect(claimTab.getAttribute("aria-selected")).toBe("true");
+    expect(urlTab.getAttribute("aria-selected")).toBe("false");
 
-it("explains shared access and the human-review requirement before submission", async () => {
-  await open();
-  expect(screen.getByText(/Automated stance is triage only/).textContent).toContain("administrator-approved");
-  expect(screen.getByText(/Shared workspace:/)).toBeTruthy();
+    expect(screen.getByText("local-onnx-v1")).toBeTruthy();
+    expect(screen.getByText("local-nli-v1")).toBeTruthy();
+
+    expect(screen.queryByText(/OFFLINE FIXTURE/i)).toBeNull();
+    expect(screen.queryByText(/Synthetic development evidence/i)).toBeNull();
+    expect(screen.queryByText(/Shared workspace:/i)).toBeNull();
+    expect(screen.queryByText(/Automated stance is triage only/i)).toBeNull();
+
+    fireEvent.change(screen.getByLabelText(/Claim or excerpt to verify/i), {
+      target: { value: "The observatory opened in Oslo in 2024." },
+    });
+    api.mockImplementation((path: string, method?: string) => {
+      if (path === "/investigations" && method === "POST") return Promise.resolve(report("NEW"));
+      if (path === "/investigations/NEW") return Promise.resolve(report("NEW", "draft"));
+      if (path === "/investigations") return Promise.resolve([report("NEW"), report("A")]);
+      if (path === "/learning") {
+        return Promise.resolve({
+          status: "collecting reviewed feedback",
+          active_ranker: "baseline-v1",
+          effective_ranker: "baseline-v1",
+          approved_live_examples: 0,
+          memory: "local-onnx-v1",
+          stance: "local-nli-v1",
+          default_provider: "duckduckgo",
+          training: "Batch only",
+        });
+      }
+      throw new Error(`Unexpected ${method} ${path}`);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Extract assertions/i }));
+    await screen.findByText(/ID: NEW/);
+    const postCall = api.mock.calls.find(([p, m]) => p === "/investigations" && m === "POST");
+    expect(postCall?.[2]).toEqual({
+      text: "The observatory opened in Oslo in 2024.",
+      input_type: "text",
+      provider: "duckduckgo",
+    });
+  });
+
+  it("shows a clean connection error with Retry button without raw env variable names", async () => {
+    api.mockRejectedValueOnce(new Error("connection refused"));
+    api.mockRejectedValueOnce(new Error("connection refused"));
+    render(<InvestigationWorkspace />);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Unable to reach the verification service");
+    expect(alert.textContent).not.toContain("NEXT_PUBLIC_API_BASE_URL");
+
+    const retryBtn = screen.getByRole("button", { name: "Retry" });
+    fireEvent.click(retryBtn);
+    await screen.findByRole("button", { name: /Claim A/ });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("renders color-coded local-nli-v1 stance labels and confidence pills on evidence cards", async () => {
+    await open();
+    const withEvidence: Investigation = {
+      ...report("NLI-1"),
+      assertions: [
+        {
+          id: "a1",
+          assertion_text: "The Aurora Observatory opened in Oslo in 2024.",
+          entity_names_json: JSON.stringify(["Aurora Observatory", "Oslo"]),
+          dates: JSON.stringify(["2024"]),
+          locations: JSON.stringify(["Oslo"]),
+          assessment: "insufficient evidence",
+          explanation: "Awaiting human review.",
+          evidence: [
+            {
+              id: "ev1",
+              source_name: "Oslo Science Journal",
+              source_url: "https://example.org/oslo",
+              content_snippet: "The Aurora Observatory officially opened in Oslo in May 2024.",
+              publication_date: "2024-05-12",
+              retrieved_at: "2026-01-01T00:00:00Z",
+              retrieval_method: "serpapi-google",
+              passage_kind: "extracted article passage",
+              predicted_stance: "supporting",
+              effective_stance: "supporting",
+              classification_method: "local-nli-v1",
+              explanation:
+                "Automated NLI prediction: supporting (confidence 0.997 >= 0.65); unreviewed classifier output never establishes sufficiency.",
+              fixture: 0,
+              ranker: "baseline-v1",
+              feedback: [],
+              source: null,
+            },
+          ],
+        },
+      ],
+    };
+    api.mockResolvedValueOnce(withEvidence);
+    click("A");
+    await screen.findByText("Oslo Science Journal ↗");
+    const supportingBadge = screen.getByText("Supporting", { selector: "span" });
+    expect(supportingBadge.className).toContain("stanceSupporting");
+    expect(screen.getByText("99.7% confidence")).toBeTruthy();
+    expect(screen.getByText("Insufficient Evidence")).toBeTruthy();
+  });
+
+  it("supports Video File upload, 50 MB validation, progress state, and editable assertions with transcript preview", async () => {
+    await open();
+    fireEvent.click(screen.getByRole("tab", { name: "Video File" }));
+    expect(screen.getByRole("tab", { name: "Video File" }).getAttribute("aria-selected")).toBe("true");
+
+    const fileInput = screen.getByLabelText(/Local video or audio file/i) as HTMLInputElement;
+
+    // Client-side 50 MB size check
+    const tooLarge = new File(["x"], "huge.mp4", { type: "video/mp4" });
+    Object.defineProperty(tooLarge, "size", { value: 51 * 1024 * 1024 });
+    fireEvent.change(fileInput, { target: { files: [tooLarge] } });
+    expect((await screen.findByRole("alert")).textContent).toContain("50 MB limit");
+    expect(createVideoInvestigation).not.toHaveBeenCalled();
+
+    // Valid local video upload -> progress status -> draft assertion editor + transcript preview
+    const validClip = new File(["video-bytes"], "briefing.mp4", { type: "video/mp4" });
+    fireEvent.change(fileInput, { target: { files: [validClip] } });
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    const uploadDeferred = deferred<Investigation>();
+    createVideoInvestigation.mockReturnValueOnce(uploadDeferred.promise);
+    fireEvent.click(screen.getByRole("button", { name: /Transcribe & extract assertions/i }));
+
+    expect((await screen.findByRole("status")).textContent).toContain(
+      "Extracting audio and transcribing locally...",
+    );
+
+    const transcribedReport: Investigation = {
+      ...report("VID-1", "draft"),
+      input_type: "VIDEO",
+      media_filename: "briefing.mp4",
+      duration_seconds: 9.5,
+      transcript: "The Aurora Observatory opened in Oslo in 2024.",
+      segments: [{ start: 0, end: 9.5, text: "The Aurora Observatory opened in Oslo in 2024." }],
+      forensics: {
+        overall_risk: "medium",
+        summary:
+          "Notable technical anomalies require closer inspection (Audio-Visual Duration Sync). Forensic signals are investigative technical indicators, not definitive proof of authenticity or manipulation.",
+        metadata: {
+          format: "mp4",
+          video_codec: "h264",
+          audio_codec: "aac",
+          width: 1920,
+          height: 1080,
+          fps: 29.97,
+          duration_seconds: 9.5,
+          encoder: "Lavf61.1.100",
+          av_drift_ms: 240.0,
+          sampled_frames: 6,
+        },
+        signals: [
+          {
+            category: "metadata",
+            name: "Container & Encoder Provenance",
+            status: "warning",
+            detail: "Re-encoded stream ('Lavf61.1.100') with stripped creation timestamp.",
+            metric: null,
+          },
+          {
+            category: "audio_visual",
+            name: "Audio-Visual Duration Sync",
+            status: "warning",
+            detail: "Noticeable A/V duration drift (240.0 ms > 150 ms threshold).",
+            metric: 240.0,
+          },
+          {
+            category: "visual",
+            name: "Error Level Analysis (ELA)",
+            status: "normal",
+            detail: "Uniform compression error distribution across sampled frames.",
+            metric: 1.82,
+          },
+        ],
+      },
+      assertions: [
+        {
+          id: "va1",
+          assertion_text: "The Aurora Observatory opened in Oslo in 2024.",
+          entity_names_json: JSON.stringify(["Aurora Observatory", "Oslo"]),
+          dates: JSON.stringify(["2024"]),
+          locations: JSON.stringify(["Oslo"]),
+          assessment: "insufficient evidence",
+          explanation: "Awaiting retrieval",
+          evidence: [],
+        },
+      ],
+    };
+
+    await act(async () => uploadDeferred.resolve(transcribedReport));
+    expect(createVideoInvestigation).toHaveBeenCalledWith(validClip, "duckduckgo");
+    expect(await screen.findByText(/ID: VID-1/)).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Media forensics" })).toBeTruthy();
+    expect(screen.getByText("Medium Risk")).toBeTruthy();
+    expect(screen.getByText(/1920×1080/)).toBeTruthy();
+    expect(screen.getByText(/h264 \/ aac/)).toBeTruthy();
+    expect(screen.getAllByText(/240\.0 ms/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("Container & Encoder Provenance")).toBeTruthy();
+    expect(screen.getByText("Error Level Analysis (ELA)")).toBeTruthy();
+    expect(screen.getByText(/Local media transcript/i)).toBeTruthy();
+    expect((screen.getByLabelText("Assertion 1") as HTMLTextAreaElement).value).toBe(
+      "The Aurora Observatory opened in Oslo in 2024.",
+    );
+    expect(screen.getByRole("button", { name: /Save assertions & search sources/i })).toBeTruthy();
+  });
+
+  it("renders Export buttons (Markdown, JSON, PDF) on loaded reports and triggers file downloads", async () => {
+    await open();
+    api.mockResolvedValueOnce(report("EXP-123456"));
+    click("A");
+    await screen.findByText(/ID: EXP-123456/);
+
+    const exportGroup = screen.getByRole("group", { name: "Export report" });
+    expect(exportGroup).toBeTruthy();
+
+    const mdBtn = screen.getByRole("button", { name: "Markdown" });
+    const jsonBtn = screen.getByRole("button", { name: "JSON" });
+    const pdfBtn = screen.getByRole("button", { name: "PDF" });
+    expect(mdBtn).toBeTruthy();
+    expect(jsonBtn).toBeTruthy();
+    expect(pdfBtn).toBeTruthy();
+
+    downloadInvestigationReport.mockResolvedValueOnce("deepverify-EXP-1234.md");
+    fireEvent.click(mdBtn);
+    await waitFor(() => expect(downloadInvestigationReport).toHaveBeenCalledWith("EXP-123456", "markdown"));
+    expect((await screen.findByRole("status")).textContent).toContain("deepverify-EXP-1234.md");
+
+    downloadInvestigationReport.mockResolvedValueOnce("deepverify-EXP-1234.json");
+    fireEvent.click(jsonBtn);
+    await waitFor(() => expect(downloadInvestigationReport).toHaveBeenCalledWith("EXP-123456", "json"));
+
+    const pdfDeferred = deferred<string>();
+    downloadInvestigationReport.mockReturnValueOnce(pdfDeferred.promise);
+    fireEvent.click(pdfBtn);
+    expect(screen.getByRole("button", { name: "PDF…" }).hasAttribute("disabled")).toBe(true);
+    await act(async () => pdfDeferred.resolve("deepverify-EXP-1234.pdf"));
+    expect(downloadInvestigationReport).toHaveBeenCalledWith("EXP-123456", "pdf");
+    expect((await screen.findByRole("status")).textContent).toContain("deepverify-EXP-1234.pdf");
+
+    // Verify export error surfaces cleanly
+    downloadInvestigationReport.mockRejectedValueOnce(new Error("Export service unavailable"));
+    fireEvent.click(screen.getByRole("button", { name: "PDF" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Export service unavailable");
+  });
+
+  it("offers Retry with DuckDuckGo when an investigation is stuck on serpapi while default_provider is duckduckgo", async () => {
+    await open();
+    const staleSerpReport: Investigation = {
+      ...report("STALE-SERP", "partial"),
+      provider: "serpapi",
+      error: "Some searches are unavailable or failed. Inspect search audit, configure the provider, then retry.",
+      assertions: [
+        {
+          id: "sa1",
+          assertion_text: "The Eiffel Tower is located in Paris, France.",
+          entity_names_json: JSON.stringify(["Eiffel Tower", "Paris", "France"]),
+          dates: JSON.stringify([]),
+          locations: JSON.stringify(["Paris", "France"]),
+          assessment: "insufficient evidence",
+          explanation: "Awaiting retrieval.",
+          evidence: [],
+        },
+      ],
+      searches: [
+        {
+          id: "s1",
+          assertion_id: "sa1",
+          query: "The Eiffel Tower is located in Paris, France.",
+          provider: "serpapi",
+          retrieved_at: "2026-12-27T16:38:21Z",
+          state: "unavailable",
+          error: "SerpAPI retrieval failed.",
+        },
+      ],
+    };
+
+    api.mockResolvedValueOnce(staleSerpReport);
+    click("A");
+    await screen.findByText(/ID: STALE-SERP/);
+    expect(screen.getByText(/Search: SerpAPI/)).toBeTruthy();
+
+    const retryDdgBtn = screen.getByRole("button", { name: "Retry with DuckDuckGo" });
+    expect(retryDdgBtn).toBeTruthy();
+
+    const switchedReport: Investigation = {
+      ...staleSerpReport,
+      provider: "duckduckgo",
+      stage: "complete",
+      error: null,
+    };
+
+    api.mockImplementation((path: string, method?: string) => {
+      if (path === "/investigations/STALE-SERP/run" && method === "POST") {
+        return Promise.resolve(switchedReport);
+      }
+      if (path === "/investigations/STALE-SERP") {
+        return Promise.resolve(switchedReport);
+      }
+      if (path === "/investigations") {
+        return Promise.resolve([switchedReport, report("B")]);
+      }
+      if (path === "/learning") {
+        return Promise.resolve({
+          status: "collecting reviewed feedback",
+          active_ranker: "baseline-v1",
+          effective_ranker: "baseline-v1",
+          approved_live_examples: 0,
+          memory: "local-onnx-v1",
+          stance: "local-nli-v1",
+          default_provider: "duckduckgo",
+          training: "Batch only",
+        });
+      }
+      throw new Error(`Unexpected ${method} ${path}`);
+    });
+
+    fireEvent.click(retryDdgBtn);
+    await waitFor(() => {
+      const runCall = api.mock.calls.find(
+        ([p, m]) => p === "/investigations/STALE-SERP/run" && m === "POST",
+      );
+      expect(runCall?.[2]).toEqual({ provider: "duckduckgo" });
+    });
+    expect(await screen.findByText(/Search: DuckDuckGo/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry with DuckDuckGo" })).toBeNull();
+  });
+
+  it("displays low-confidence transcript warning banner and renders wrapped Related investigations cards", async () => {
+    await open();
+    const noisyVideoReport: Investigation = {
+      ...report("NOISY-VID", "draft"),
+      input_type: "VIDEO",
+      media_filename: "clip.mp4",
+      transcript: "In fact this is a book in the book where the book was in the book.",
+      segments: [{ start: 0, end: 5.2, text: "In fact this is a book in the book where the book was in the book." }],
+      language: "hi",
+      language_probability: 0.54,
+      avg_logprob: -1.28,
+      low_confidence: true,
+      quality_note:
+        "Low acoustic transcription confidence detected (noisy or music-heavy audio). Detected non-English audio ('HI'); verify or translate extracted assertions before English web search.",
+      assertions: [
+        {
+          id: "na1",
+          assertion_text: "In fact this is a book in the book.",
+          entity_names_json: JSON.stringify([]),
+          dates: JSON.stringify([]),
+          locations: JSON.stringify([]),
+          assessment: "insufficient evidence",
+          explanation: "Awaiting retrieval.",
+          evidence: [],
+        },
+      ],
+      related: [
+        {
+          claim_id: "B",
+          stage: "complete",
+          provider: "duckduckgo",
+          memory_text:
+            "A related prior investigation with a very-long-unbroken-claim-summary-segment-that-must-wrap-inside-the-card-container",
+          created_at: "2026-01-02T00:00:00Z",
+          method: "local-onnx-v1",
+          reuse: "Related research reference only",
+          similarity: 0.84,
+        },
+      ],
+    };
+
+    api.mockResolvedValueOnce(noisyVideoReport);
+    click("A");
+    await screen.findByText(/ID: NOISY-VID/);
+
+    const warningBanner = screen.getByTestId("transcript-quality-warning");
+    expect(warningBanner.textContent).toContain("Review transcript before searching:");
+    expect(warningBanner.textContent).toContain("Detected non-English audio ('HI')");
+    expect(screen.getByText(/Language: HI \(54%\)/)).toBeTruthy();
+
+    const relatedBtn = screen.getByRole("button", { name: /84% match/ });
+    expect(relatedBtn).toBeTruthy();
+    api.mockResolvedValueOnce(report("B"));
+    fireEvent.click(relatedBtn);
+    await screen.findByText(/ID: B/);
+  });
+
+  it("sends task=translate when Translate toggle is checked and renders language, Translated badge, and low-confidence warning immediately on upload", async () => {
+    await open();
+    fireEvent.click(screen.getByRole("tab", { name: "Video File" }));
+
+    const fileInput = screen.getByLabelText(/Local video or audio file/i) as HTMLInputElement;
+    const whatsappClip = new File(["video-bytes"], "whatsapp-hindi.mp4", { type: "video/mp4" });
+    fireEvent.change(fileInput, { target: { files: [whatsappClip] } });
+
+    const translateCheckbox = screen.getByLabelText(
+      /Translate non-English speech to English/i,
+    ) as HTMLInputElement;
+    expect(translateCheckbox.checked).toBe(false);
+    fireEvent.click(translateCheckbox);
+    expect(translateCheckbox.checked).toBe(true);
+
+    const langSelect = screen.getByLabelText(/Spoken language/i) as HTMLSelectElement;
+    fireEvent.change(langSelect, { target: { value: "hi" } });
+
+    const uploadedDraft: Investigation = {
+      ...report("WA-HINDI-1", "draft"),
+      input_type: "VIDEO",
+      media_filename: "whatsapp-hindi.mp4",
+      duration_seconds: 40.6,
+      task: "translate",
+      language: "hi",
+      language_probability: 0.88,
+      low_confidence: true,
+      quality_note:
+        "Transcript ends early at 18.0s of a 40.6s clip while audio continues; softer or background-masked speech may have been skipped.",
+      transcript_quality: {
+        task: "translate",
+        language: "hi",
+        language_probability: 0.88,
+        low_confidence: true,
+        quality_note:
+          "Transcript ends early at 18.0s of a 40.6s clip while audio continues; softer or background-masked speech may have been skipped.",
+      },
+      transcript: "The speaker discussed regional education programs. Officials announced new training centers.",
+      segments: [
+        { start: 0, end: 9.2, text: "The speaker discussed regional education programs." },
+        { start: 9.2, end: 18.0, text: "Officials announced new training centers." },
+      ],
+      assertions: [
+        {
+          id: "wa1",
+          assertion_text: "The speaker discussed regional education programs.",
+          entity_names_json: JSON.stringify([]),
+          dates: JSON.stringify([]),
+          locations: JSON.stringify([]),
+          assessment: "insufficient evidence",
+          explanation: "Awaiting retrieval.",
+          evidence: [],
+        },
+        {
+          id: "wa2",
+          assertion_text: "Officials announced new training centers.",
+          entity_names_json: JSON.stringify([]),
+          dates: JSON.stringify([]),
+          locations: JSON.stringify([]),
+          assessment: "insufficient evidence",
+          explanation: "Awaiting retrieval.",
+          evidence: [],
+        },
+      ],
+    };
+
+    createVideoInvestigation.mockResolvedValueOnce(uploadedDraft);
+    fireEvent.click(screen.getByRole("button", { name: /Transcribe & extract assertions/i }));
+
+    await screen.findByText(/ID: WA-HINDI-1/);
+    expect(createVideoInvestigation).toHaveBeenCalledWith(whatsappClip, {
+      provider: "duckduckgo",
+      task: "translate",
+      language: "hi",
+    });
+
+    // Immediately visible on the fresh POST upload draft view without reload
+    expect(screen.getByText("Language: HI (88%)")).toBeTruthy();
+    expect(screen.getByText("Translated to English")).toBeTruthy();
+    const warning = screen.getByTestId("transcript-quality-warning");
+    expect(warning.textContent).toContain("18.0s of a 40.6s clip");
+    expect(warning.textContent).toContain("WHISPER_MODEL=small");
+    expect((screen.getByLabelText("Assertion 1") as HTMLTextAreaElement).value).toBe(
+      "The speaker discussed regional education programs.",
+    );
+    expect((screen.getByLabelText("Assertion 2") as HTMLTextAreaElement).value).toBe(
+      "Officials announced new training centers.",
+    );
+  });
 });
