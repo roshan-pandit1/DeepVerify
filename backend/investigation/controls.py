@@ -136,7 +136,7 @@ def event(db, kind, cost=0):
     db.execute('INSERT INTO workspace_events VALUES (?,?,?,?,?)', (uid(), kind, time.time(), cost, ''))
 
 
-def admit_request():
+def admit_request(lease_seconds=120):
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
         limits = policy(db)
@@ -147,7 +147,7 @@ def admit_request():
         if db.execute('SELECT COUNT(*) FROM workspace_request_leases').fetchone()[0] >= limits['active_requests']:
             raise LimitExceeded('Workspace concurrent request limit reached. Retry later.')
         identifier = uid()
-        db.execute('INSERT INTO workspace_request_leases VALUES (?,?)', (identifier, current + 120))
+        db.execute('INSERT INTO workspace_request_leases VALUES (?,?)', (identifier, current + lease_seconds))
         event(db, 'request')
         # Retain paid reservations; trim only expired request/submission rate events.
         db.execute("DELETE FROM workspace_events WHERE kind IN ('request','submission') AND occurred<?", (current - 3600,))
@@ -175,6 +175,13 @@ def queue_capacity(db, added=1):
         raise LimitExceeded('Workspace queue is full. Wait for existing investigations to finish.')
 
 
+ZERO_COST_PROVIDERS = ('duckduckgo', 'offline')
+
+
+def is_zero_cost_provider(provider_name):
+    return (provider_name or '').strip().lower() in ZERO_COST_PROVIDERS
+
+
 def search_cost(db, claim_id=None):
     value = policy(db)['search_cost_microusd']
     if claim_id:
@@ -186,12 +193,26 @@ def search_cost(db, claim_id=None):
     return value
 
 
+def provider_search_cost(db, provider_name, claim_id=None):
+    if is_zero_cost_provider(provider_name):
+        return 0
+    return search_cost(db, claim_id)
+
+
+def claim_search_cost(db, claim_id=None):
+    if claim_id:
+        row = db.execute('SELECT provider FROM investigations WHERE claim_id=?', (claim_id,)).fetchone()
+        if row:
+            return provider_search_cost(db, row['provider'], claim_id)
+    return search_cost(db, claim_id)
+
+
 def check_external(db, kind, cost=0):
     limits = policy(db)
     since = time.time() - 86400
     if count(db, kind, since) >= limits['searches_per_day' if kind == 'search' else 'sources_per_day']:
         raise LimitExceeded('Workspace daily external-request budget reached. No request was issued.')
-    if kind == 'search':
+    if kind == 'search' and cost > 0:
         spent = db.execute("SELECT COALESCE(SUM(cost_microusd),0) FROM workspace_events WHERE kind='search' AND occurred>?", (since,)).fetchone()[0]
         if spent + cost > limits['daily_cost_microusd']:
             raise LimitExceeded('Workspace daily provider-cost budget reached. No request was issued.')
@@ -204,7 +225,7 @@ def reserve_external(kind, claim_id=None, owner=None):
         db.execute('BEGIN IMMEDIATE')
         if owner and not db.execute("SELECT 1 FROM investigation_jobs WHERE claim_id=? AND owner=? AND state='running' AND lease_until>?", (claim_id, owner, time.time())).fetchone():
             raise LimitExceeded('Worker lease lost before external request. No request was issued.')
-        cost = search_cost(db, claim_id) if kind == 'search' else 0
+        cost = claim_search_cost(db, claim_id) if kind == 'search' else 0
         check_external(db, kind, cost)
         event(db, kind, cost)
 

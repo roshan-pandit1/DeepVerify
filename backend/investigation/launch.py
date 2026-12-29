@@ -13,7 +13,11 @@ def main():
     try:
         validate_storage()
         from .controls import validate_boundary
+        from .memory import validate_provider
+        from .stance import validate_classifier
         validate_boundary()
+        validate_provider()
+        validate_classifier()
     except ValueError as exc:
         parser.exit(1, str(exc) + '\n')
     if args.role == 'worker':

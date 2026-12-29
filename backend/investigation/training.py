@@ -8,7 +8,16 @@ import os
 import re
 from collections import defaultdict
 
-from .ranking import FEATURE_VERSION, FEATURES, artifact_dir, baseline, tokens
+from .ranking import (
+    FEATURE_SPECS,
+    FEATURE_VERSION,
+    FEATURES,
+    active_feature_version,
+    artifact_dir,
+    baseline,
+    prepare_row_features,
+    tokens,
+)
 from .store import connect, migrate, now, uid, rows
 
 DATASET_VERSION = 'approved-live-relevance-v1'
@@ -112,57 +121,70 @@ def write(name, data):
     temporary.replace(target)
 
 
-def export():
+def export(feature_version=None):
+    ver = feature_version or active_feature_version()
+    if ver not in FEATURE_SPECS:
+        raise ValueError(f"Unsupported feature version '{ver}'")
     with connect() as db:
-        data = eligible_data(db)
-    dataset = {'version': DATASET_VERSION, 'feature_version': FEATURE_VERSION, 'examples': data}
+        data = prepare_row_features(eligible_data(db), ver)
+    dataset = {'version': DATASET_VERSION, 'feature_version': ver, 'examples': data}
     identifier = digest(dataset)
     write(f'dataset-{identifier}.json', dataset)
-    return {'dataset_id': identifier, 'examples': len(data), 'path': str(artifact_dir() / f'dataset-{identifier}.json')}
+    return {'dataset_id': identifier, 'examples': len(data), 'feature_version': ver,
+            'path': str(artifact_dir() / f'dataset-{identifier}.json')}
 
 
-def load_dataset(identifier):
+def _load_dataset_bundle(identifier):
     if not re.fullmatch('[a-f0-9]{64}', identifier):
         raise ValueError('Use the dataset_id returned by export')
     dataset = json.loads((artifact_dir() / f'dataset-{identifier}.json').read_text())
-    if digest(dataset) != identifier or dataset['feature_version'] != FEATURE_VERSION:
+    ver = dataset.get('feature_version')
+    if digest(dataset) != identifier or ver not in FEATURE_SPECS:
         raise ValueError('Dataset integrity/version check failed')
     with connect() as db:
-        if dataset['examples'] != eligible_data(db):
+        if dataset['examples'] != prepare_row_features(eligible_data(db), ver):
             raise ValueError('Approved feedback changed. Export a fresh dataset before training or promotion.')
-    return dataset['examples']
+    return dataset['examples'], ver
+
+
+def load_dataset(identifier):
+    return _load_dataset_bundle(identifier)[0]
 
 
 def train(identifier):
     from sklearn.linear_model import LogisticRegression
     import sklearn
-    data = load_dataset(identifier)
+    data, ver = _load_dataset_bundle(identifier)
     train_ids, test_ids, groups = grouped_split(data)
     enough(data, train_ids, test_ids, groups)
     model = LogisticRegression(random_state=17, max_iter=1000, class_weight='balanced')
     model.fit([data[i]['features'] for i in train_ids], [data[i]['label'] for i in train_ids])
     model_id = 'candidate-' + uid()
     artifact = {'model_id': model_id, 'created_at': now(), 'dataset_id': identifier,
-                'feature_version': FEATURE_VERSION, 'features': FEATURES, 'sklearn_version': sklearn.__version__,
+                'feature_version': ver, 'features': FEATURE_SPECS[ver], 'sklearn_version': sklearn.__version__,
                 'coefficients': model.coef_[0].tolist(), 'intercept': float(model.intercept_[0]),
                 'train_indices': train_ids, 'test_indices': test_ids, 'groups': groups}
     write(f'{model_id}.json', artifact)
-    return {'model_id': model_id, 'train_examples': len(train_ids), 'test_examples': len(test_ids), 'groups': groups}
+    return {'model_id': model_id, 'train_examples': len(train_ids), 'test_examples': len(test_ids),
+            'groups': groups, 'feature_version': ver}
 
 
-def train_reviewed(identifier):
+def train_reviewed(identifier, feature_version=None):
     """Fit only the immutable train partition; validation selects, holdout never selects."""
     from sklearn.linear_model import LogisticRegression
     import sklearn
     from . import datasets
+    ver = feature_version or active_feature_version()
+    if ver not in FEATURE_SPECS:
+        raise ValueError(f"Unsupported feature version '{ver}'")
     data = datasets.load(identifier)
     if data['dataset']['synthetic']:
         raise ValueError('Synthetic evaluation datasets cannot train promotable models')
     with connect() as db:
         if db.execute('SELECT 1 FROM evaluation_holdout_locks WHERE dataset_id=?', (identifier,)).fetchone():
             raise ValueError('Final holdout audit already started; this dataset cannot be used for further model selection')
-    train_rows = datasets.ranking_rows(data, 'train')
-    validation = datasets.ranking_rows(data, 'validation')
+    train_rows = datasets.ranking_rows(data, 'train', feature_version=ver)
+    validation = datasets.ranking_rows(data, 'validation', feature_version=ver)
     all_rows = train_rows + validation
     groups = len({c['component'] for c in data['cases'] if c['split'] != 'holdout'})
     enough(all_rows, list(range(len(train_rows))), list(range(len(train_rows), len(all_rows))), groups)
@@ -170,14 +192,14 @@ def train_reviewed(identifier):
     model.fit([r['features'] for r in train_rows], [r['label'] for r in train_rows])
     model_id = 'candidate-' + uid()
     artifact = {'model_id': model_id, 'created_at': now(), 'evaluation_dataset_id': identifier,
-                'evaluation_dataset_hash': data['dataset']['frozen_hash'], 'feature_version': FEATURE_VERSION,
-                'features': FEATURES, 'sklearn_version': sklearn.__version__, 'seed': data['dataset']['seed'],
+                'evaluation_dataset_hash': data['dataset']['frozen_hash'], 'feature_version': ver,
+                'features': FEATURE_SPECS[ver], 'sklearn_version': sklearn.__version__, 'seed': data['dataset']['seed'],
                 'coefficients': model.coef_[0].tolist(), 'intercept': float(model.intercept_[0]),
                 'train_example_ids': [r['feedback_id'] for r in train_rows],
                 'validation_example_ids': [r['feedback_id'] for r in validation], 'groups': groups}
     write(f'{model_id}.json', artifact)
     return {'model_id': model_id, 'train_examples': len(train_rows), 'validation_examples': len(validation),
-            'holdout_used': False, 'seed': data['dataset']['seed']}
+            'holdout_used': False, 'seed': data['dataset']['seed'], 'feature_version': ver}
 
 
 def load_model(model_id):
@@ -198,12 +220,13 @@ def evaluate(model_id):
                 'baseline': result['ranking']['baseline'], 'candidate': result['ranking']['candidate'],
                 'eligible': result['ranking']['promotion_gate_passed'], 'stage_report_id': result['report_id'],
                 'partition': 'validation', 'holdout_used': False}
-    data = load_dataset(model['dataset_id'])
+    data, ver = _load_dataset_bundle(model['dataset_id'])
     train_ids, test_ids, groups = grouped_split(data)
     enough(data, train_ids, test_ids, groups)
-    if train_ids != model['train_indices'] or test_ids != model['test_indices'] or model['feature_version'] != FEATURE_VERSION:
+    expected_features = FEATURE_SPECS.get(model.get('feature_version'))
+    if train_ids != model['train_indices'] or test_ids != model['test_indices'] or not expected_features or model['feature_version'] != ver:
         raise ValueError('Split or feature version mismatch')
-    if len(model['coefficients']) != len(FEATURES) or not all(math.isfinite(x) for x in model['coefficients'] + [model['intercept']]):
+    if len(model['coefficients']) != len(expected_features) or not all(math.isfinite(x) for x in model['coefficients'] + [model['intercept']]):
         raise ValueError('Invalid candidate coefficients')
     candidate = lambda x: sum(a * b for a, b in zip(x, model['coefficients'])) + model['intercept']
     base, result = metrics(data, test_ids, baseline), metrics(data, test_ids, candidate)
@@ -266,6 +289,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('command', choices=['export', 'train', 'train-reviewed', 'evaluate', 'promote', 'rollback'])
     parser.add_argument('identifier', nargs='?', default='baseline-v1')
+    parser.add_argument('--feature-version', choices=sorted(FEATURE_SPECS), default=None)
     parser.add_argument('--token', required=True, help='Must match INVESTIGATION_ADMIN_TOKEN')
     args = parser.parse_args()
     expected = os.getenv('INVESTIGATION_ADMIN_TOKEN', '')
@@ -273,7 +297,14 @@ def main():
         parser.error('Valid administrator token required')
     migrate()
     try:
-        actions = {'export': export, 'train': train, 'train-reviewed': train_reviewed, 'evaluate': evaluate, 'promote': promote, 'rollback': rollback}
+        actions = {
+            'export': lambda: export(args.feature_version),
+            'train': train,
+            'train-reviewed': lambda identifier: train_reviewed(identifier, args.feature_version),
+            'evaluate': evaluate,
+            'promote': promote,
+            'rollback': rollback,
+        }
         result = actions[args.command]() if args.command == 'export' else actions[args.command](args.identifier)
         print(json.dumps(result, indent=2))
     except (ValueError, OSError) as exc:

@@ -22,7 +22,7 @@ def unused_port():
 
 
 def wait_ready(url, process):
-    for _ in range(100):
+    for _ in range(150):
         if process.poll() is not None:
             raise RuntimeError('Smoke server exited before becoming ready; check dependencies/build')
         try:
@@ -41,10 +41,22 @@ def run(with_frontend=False):
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='synthetic-smoke-', dir=root) as directory:
         token = secrets.token_urlsafe(32)
-        env = dict(os.environ, INVESTIGATION_DB=directory + '/synthetic.db', INVESTIGATION_ARTIFACTS=directory + '/artifacts',
-                   INVESTIGATION_ADMIN_TOKEN=token, SERPAPI_API_KEY='', INVESTIGATION_DEPLOYMENT='local',
-                   DEEPVERIFY_PYTHON=sys.executable, INVESTIGATION_ALLOWED_HOSTS='localhost,127.0.0.1,::1',
-                   INVESTIGATION_SEARCH_UNIT_COST_USD='0', FRONTEND_URL='http://localhost:3000')
+        env = dict(
+            os.environ,
+            INVESTIGATION_DB=directory + '/synthetic.db',
+            INVESTIGATION_ARTIFACTS=directory + '/artifacts',
+            INVESTIGATION_ADMIN_TOKEN=token,
+            SERPAPI_API_KEY='',
+            INVESTIGATION_DEFAULT_PROVIDER='duckduckgo',
+            EMBEDDING_PROVIDER='lexical-jaccard-v1',
+            STANCE_CLASSIFIER='guarded-rules',
+            RERANKER_FEATURE_VERSION='lexical-entities-temporal-v1',
+            INVESTIGATION_DEPLOYMENT='local',
+            DEEPVERIFY_PYTHON=sys.executable,
+            INVESTIGATION_ALLOWED_HOSTS='localhost,127.0.0.1,::1',
+            INVESTIGATION_SEARCH_UNIT_COST_USD='0',
+            FRONTEND_URL='http://localhost:3000',
+        )
         api_port = unused_port()
         processes = []
         with open(directory + '/servers.log', 'w') as log:

@@ -149,12 +149,47 @@ def migrate():
         CREATE TABLE IF NOT EXISTS failure_observation_reviews (
           id TEXT PRIMARY KEY, observation_id TEXT NOT NULL REFERENCES failure_observations(id), decision TEXT NOT NULL,
           reviewer TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS memory_embeddings (
+          claim_id TEXT NOT NULL REFERENCES investigations(claim_id) ON DELETE CASCADE,
+          embedding_version TEXT NOT NULL, provider TEXT NOT NULL,
+          fixture INTEGER NOT NULL CHECK(fixture IN (0, 1)),
+          dimensions INTEGER NOT NULL CHECK(dimensions > 0),
+          vector BLOB NOT NULL, text_hash TEXT NOT NULL, created_at TEXT NOT NULL,
+          PRIMARY KEY (claim_id, embedding_version));
+        CREATE INDEX IF NOT EXISTS memory_embeddings_lookup
+          ON memory_embeddings(embedding_version, fixture, provider);
+        CREATE TABLE IF NOT EXISTS assertion_embeddings (
+          assertion_id TEXT NOT NULL REFERENCES assertions(id) ON DELETE CASCADE,
+          claim_id TEXT NOT NULL REFERENCES investigations(claim_id) ON DELETE CASCADE,
+          embedding_version TEXT NOT NULL,
+          fixture INTEGER NOT NULL CHECK(fixture IN (0, 1)),
+          dimensions INTEGER NOT NULL CHECK(dimensions > 0),
+          vector BLOB NOT NULL, text_hash TEXT NOT NULL, created_at TEXT NOT NULL,
+          PRIMARY KEY (assertion_id, embedding_version));
+        CREATE INDEX IF NOT EXISTS assertion_embeddings_lookup
+          ON assertion_embeddings(embedding_version, fixture, claim_id);
+        CREATE TABLE IF NOT EXISTS media_forensics (
+          claim_id TEXT PRIMARY KEY REFERENCES investigations(claim_id) ON DELETE CASCADE,
+          overall_risk TEXT NOT NULL,
+          report_json TEXT NOT NULL,
+          created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS media_transcripts (
+          claim_id TEXT PRIMARY KEY REFERENCES investigations(claim_id) ON DELETE CASCADE,
+          duration_seconds REAL NOT NULL,
+          segments_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          metadata_json TEXT);
         ''')
+        transcript_cols = {r[1] for r in db.execute('PRAGMA table_info(media_transcripts)')}
+        if 'metadata_json' not in transcript_cols:
+            db.execute('ALTER TABLE media_transcripts ADD COLUMN metadata_json TEXT')
         db.execute('INSERT OR IGNORE INTO investigation_migrations VALUES (1, ?)', (now(),))
         db.execute('INSERT OR IGNORE INTO investigation_migrations VALUES (2, ?)', (now(),))
         db.execute('INSERT OR IGNORE INTO investigation_migrations VALUES (3, ?)', (now(),))
         db.execute('INSERT OR IGNORE INTO investigation_migrations VALUES (4, ?)', (now(),))
         db.execute('INSERT OR IGNORE INTO investigation_migrations VALUES (5, ?)', (now(),))
+        db.execute('INSERT OR IGNORE INTO investigation_migrations VALUES (6, ?)', (now(),))
+        db.execute('INSERT OR IGNORE INTO investigation_migrations VALUES (7, ?)', (now(),))
         from .controls import environment_policy
         db.execute('INSERT OR IGNORE INTO workspace_policy VALUES (1,?)', (json.dumps(environment_policy(), sort_keys=True),))
 
@@ -170,4 +205,4 @@ def rows(db, sql, args=()):
 
 if __name__ == '__main__':
     migrate()
-    print('Additive investigation migrations through 5 applied; existing records preserved.')
+    print('Additive investigation migrations through 7 applied; existing records preserved.')

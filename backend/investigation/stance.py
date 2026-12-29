@@ -1,12 +1,102 @@
 """Replaceable, conservative passage interpretation; ranking is never truth confidence."""
+from __future__ import annotations
+
 import os
 import re
-from typing import Protocol
+from typing import Optional, Protocol
 
 from .extraction import metadata
 from .ranking import tokens
 
 VERSION = 'guarded-passage-rules-v2'
+MIN_SEMANTIC_SIMILARITY_FLOOR = 0.38
+MIN_ZERO_LEXICAL_SEMANTIC_FLOOR = 0.45
+MIN_LEXICAL_OVERLAP_FLOOR = 0.20
+
+_GENERIC_TOPICAL_STOPWORDS = frozenset({
+    'about', 'actually', 'after', 'again', 'against', 'all', 'almost', 'already', 'also',
+    'although', 'always', 'among', 'and', 'another', 'any', 'anyone', 'anything', 'are',
+    'around', 'because', 'been', 'before', 'being', 'between', 'both', 'but', 'can', 'cannot',
+    'come', 'coming', 'could', 'did', 'does', 'doing', 'done', 'down', 'during', 'each',
+    'either', 'else', 'even', 'ever', 'every', 'everyone', 'everything', 'fact', 'for', 'from',
+    'further', 'get', 'gets', 'getting', 'give', 'given', 'giving', 'goes', 'going', 'got',
+    'had', 'hand', 'has', 'have', 'having', 'help', 'helps', 'her', 'here', 'hers', 'herself',
+    'him', 'himself', 'his', 'how', 'however', 'important', 'into', 'its', 'itself', 'just',
+    'keep', 'keeps', 'kind', 'know', 'let', 'lets', 'like', 'look', 'lot', 'lots', 'made',
+    'make', 'makes', 'making', 'many', 'may', 'maybe', 'might', 'more', 'most', 'much', 'must',
+    'myself', 'near', 'need', 'neither', 'never', 'next', 'none', 'nor', 'not', 'nothing',
+    'now', 'off', 'often', 'once', 'one', 'only', 'onto', 'other', 'others', 'ought', 'our',
+    'ours', 'ourselves', 'out', 'over', 'own', 'people', 'perhaps', 'person', 'put', 'putting',
+    'quite', 'rather', 'realized', 'really', 'said', 'same', 'say', 'says', 'see', 'seem',
+    'seemed', 'seems', 'several', 'shall', 'she', 'should', 'since', 'some', 'someone',
+    'something', 'sometimes', 'still', 'stuff', 'such', 'take', 'taken', 'taking', 'tell',
+    'than', 'that', 'the', 'their', 'theirs', 'them', 'themselves', 'then', 'there',
+    'therefore', 'these', 'they', 'thing', 'things', 'think', 'this', 'those', 'though',
+    'through', 'thus', 'time', 'times', 'today', 'together', 'too', 'took', 'toward',
+    'towards', 'try', 'under', 'unless', 'until', 'upon', 'use', 'used', 'using', 'usually',
+    'very', 'want', 'was', 'way', 'ways', 'well', 'were', 'what', 'whatever', 'when', 'where',
+    'whether', 'which', 'while', 'who', 'whom', 'whose', 'why', 'will', 'with', 'within',
+    'without', 'work', 'working', 'would', 'yeah', 'yet', 'you', 'your', 'yours', 'yourself',
+})
+
+
+def _topical_tokens(text: str) -> set[str]:
+    return {
+        tok for tok in re.findall(r'\b\w{3,}\b', (text or '').lower())
+        if tok not in _GENERIC_TOPICAL_STOPWORDS
+    }
+
+
+def gate_stance_by_relevance(
+    assertion: str,
+    passage: str,
+    classification: dict,
+    *,
+    lexical_overlap: float | None = None,
+    semantic_similarity: float | None = None,
+    has_semantic: bool = False,
+) -> dict:
+    """Suppress false supporting/contradicting NLI predictions when candidate passage is off-topic."""
+    raw_stance = classification.get('stance')
+    if raw_stance not in ('supporting', 'contradicting'):
+        return classification
+
+    ta = _topical_tokens(assertion)
+    tp = _topical_tokens(passage)
+    shared_topical = len(ta & tp)
+
+    if lexical_overlap is not None:
+        lex = float(lexical_overlap)
+    else:
+        base_a = tokens(assertion)
+        base_p = tokens(passage)
+        lex = len(base_a & base_p) / max(1, len(base_a))
+
+    if has_semantic and semantic_similarity is not None:
+        sem = float(semantic_similarity)
+        off_topic = (
+            (sem < MIN_SEMANTIC_SIMILARITY_FLOOR and lex < MIN_LEXICAL_OVERLAP_FLOOR)
+            or (shared_topical == 0 and sem < MIN_ZERO_LEXICAL_SEMANTIC_FLOOR)
+        )
+    else:
+        sem = None
+        off_topic = shared_topical == 0 and lex < 0.15
+
+    if not off_topic:
+        return classification
+
+    conf = classification.get('confidence')
+    conf_detail = f' ({raw_stance}, {float(conf):.3f})' if isinstance(conf, (int, float)) else f' ({raw_stance})'
+    sem_detail = f', semantic similarity {sem:.2f}' if sem is not None else ''
+    return {
+        **classification,
+        'stance': 'unrelated',
+        'gated_from': raw_stance,
+        'explanation': (
+            f'Low topical relevance (lexical overlap {lex:.2f}{sem_detail}); '
+            f'NLI stance{conf_detail} suppressed to avoid false contradiction.'
+        ),
+    }
 
 
 class StanceClassifier(Protocol):
@@ -54,14 +144,25 @@ class LegacyRules:
                 'explanation': 'Lexical triage only; no semantic support or contradiction inferred.'}
 
 
-def classifier():
-    # No external model required; optional implementations must implement the protocol.
-    name = os.getenv('STANCE_CLASSIFIER', 'guarded-rules')
-    if name == 'legacy':
+def classifier(name=None):
+    # No external model required by default; local-nli-v1 fails strictly if model files are missing.
+    raw = name if name is not None else os.getenv('STANCE_CLASSIFIER', 'guarded-rules')
+    selected = raw.strip()
+    if selected == 'guarded-rules':
+        return GuardedRules()
+    if selected == 'legacy':
         return LegacyRules()
-    if name != 'guarded-rules':
-        raise ValueError('Unknown STANCE_CLASSIFIER. Configure guarded-rules or legacy.')
-    return GuardedRules()
+    if selected == 'local-nli-v1':
+        from .onnx_stance import load_onnx_stance_classifier
+        return load_onnx_stance_classifier()
+    from .onnx_stance import StanceModelError
+    raise StanceModelError(
+        f"Unknown STANCE_CLASSIFIER '{selected}'. Configure 'guarded-rules', 'legacy', or 'local-nli-v1'."
+    )
+
+
+def validate_classifier():
+    return classifier()
 
 
 def classify(assertion, passage):

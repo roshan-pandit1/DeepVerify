@@ -1,5 +1,9 @@
 # Environments
 node_modules/
+.env
+.env.*
+!.env.example
+!.env.*.example
 backend/.env
 backend/venv/
 frontend/.env.local
@@ -14,14 +18,13 @@ __pycache__/
 *.log
 backend/backend.log
 
-# Databases
+# Databases & Backups
 *.db
-*.sqlite
-*.sqlite3
 *.db-wal
 *.db-shm
-*.sqlite-wal
-*.sqlite-shm
+*.db-journal
+*.sqlite*
+*.bak
 
 # Large Media Files
 *.mp4
@@ -29,6 +32,9 @@ backend/backend.log
 *.mov
 *.mkv
 *.webm
+*.mp3
+*.wav
+*.m4a
 
 # OS generated files
 .DS_Store
@@ -40,6 +46,7 @@ ehthumbs.db
 Thumbs.db
 .agents/
 .venv/
+.venv-train/
 .pytest_cache/
 backend/investigation-data/
 investigation-data/

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit, urljoin
 from bs4 import BeautifulSoup
 
 MAX_BYTES = 1_000_000
+USER_AGENT = 'DeepVerify/1.0 (https://github.com/roshan-pandit1/DeepVerify; keyless-verification)'
 DNS_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix='public-dns')
 
 
@@ -64,7 +65,7 @@ def fetch_document(url):
                 sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parts.hostname)
             conn.sock = sock
             target = (parts.path or '/') + ('?' + parts.query if parts.query else '')
-            conn.request('GET', target, headers={'Host': parts.netloc, 'User-Agent': 'DeepVerify/1.0', 'Accept-Encoding': 'identity'})
+            conn.request('GET', target, headers={'Host': parts.netloc, 'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity'})
             response = conn.getresponse()
             if response.status in (301, 302, 303, 307, 308):
                 url = urljoin(url, response.getheader('Location', ''))
