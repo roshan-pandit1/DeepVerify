@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - rebuild/investigation-platform
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend Tests & Dependency Guardrail
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install system media tools (ffmpeg & ffprobe)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements-investigation.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements-investigation.txt
+
+      - name: Enforce lightweight CPU-only dependency guardrail
+        run: |
+          python -c "import importlib.util; forbidden = ['torch', 'transformers', 'sentence_transformers', 'datasets', 'optimum', 'cv2']; found = [m for m in forbidden if importlib.util.find_spec(m) is not None]; assert not found, f'Forbidden heavy packages installed: {found}'; print('Dependency guardrail passed:', forbidden)"
+
+      - name: Verify ffmpeg and ffprobe binaries
+        run: ffmpeg -version && ffprobe -version
+
+      - name: Run backend pytest suite
+        working-directory: backend
+        run: python -m pytest investigation_tests -q
+
+  frontend:
+    name: Frontend Tests, Typecheck, Lint & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Vitest unit tests
+        run: npm test
+
+      - name: Run TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Run ESLint
+        run: npx eslint src/components/InvestigationWorkspace.tsx src/app/review/page.tsx src/app/evaluation/page.tsx src/lib/investigation-api.ts src/app/page.tsx src/app/history/page.tsx tests vitest.config.mts next.config.ts
+
+      - name: Build production Next.js app
+        env:
+          NEXT_PUBLIC_API_BASE_URL: http://127.0.0.1:8000
+        run: npm run build
+
+  smoke:
+    name: Full-Stack Production Smoke
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install system media tools (ffmpeg & ffprobe)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements-investigation.txt
+
+      - name: Set up Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements-investigation.txt
+
+      - name: Install and build production frontend
+        working-directory: frontend
+        env:
+          NEXT_PUBLIC_API_BASE_URL: http://127.0.0.1:8000
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run full-stack production smoke test
+        working-directory: backend
+        env:
+          INVESTIGATION_DEPLOYMENT: local
+          INVESTIGATION_DEFAULT_PROVIDER: duckduckgo
+          EMBEDDING_PROVIDER: lexical-jaccard-v1
+          STANCE_CLASSIFIER: guarded-rules
+          RERANKER_FEATURE_VERSION: lexical-entities-temporal-v1
+          INVESTIGATION_SEARCH_UNIT_COST_USD: "0"
+          FRONTEND_URL: http://localhost:3000
+        run: python -m investigation.smoke --with-frontend
