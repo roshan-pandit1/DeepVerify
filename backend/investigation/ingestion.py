@@ -90,7 +90,12 @@ def fetch_document(url):
                 if total > MAX_BYTES:
                     raise FetchFailure('size_limit', 'Article exceeds the 1 MB response limit.', url)
                 chunks.append(chunk)
-            return {'body': b''.join(chunks), 'final_url': url, 'content_type': response.getheader('Content-Type', '')}
+            return {
+                'body': b''.join(chunks),
+                'final_url': url,
+                'content_type': response.getheader('Content-Type', ''),
+                'http_status': response.status,
+            }
         except (OSError, http.client.HTTPException) as exc:
             raise FetchFailure('timeout' if isinstance(exc, socket.timeout) else 'network_error', 'Source response failed.', url) from exc
         finally:

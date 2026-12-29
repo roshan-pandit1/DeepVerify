@@ -8,10 +8,15 @@ import {
   createImageInvestigation,
   createVideoInvestigation,
   downloadInvestigationReport,
+  fetchEvidenceSnapshot,
+  getInvestigationStreamUrl,
   type Evidence,
+  type EvidenceSnapshot,
   type ExportFormat,
   type ForensicSignal,
   type Investigation,
+  type InvestigationStreamEvent,
+  type InvestigationStreamEventType,
   type Learning,
   type MediaForensicsReport,
   type Summary,
@@ -92,6 +97,86 @@ function formatProviderName(provider: string): string {
   if (provider === "serpapi") return "SerpAPI";
   if (provider === "offline") return "Offline";
   return provider;
+}
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+type LiveStreamPhase = "queued" | "searching" | "extracting" | "scoring";
+
+const STREAM_EVENT_NAMES: readonly InvestigationStreamEventType[] = [
+  "queued",
+  "stage",
+  "searching",
+  "search_done",
+  "extracting",
+  "archiving",
+  "evidence_added",
+  "evidence_scored",
+  "complete",
+  "partial",
+  "failed",
+];
+
+function describeStreamEvent(event: InvestigationStreamEvent): {
+  phase: LiveStreamPhase;
+  detail: string;
+} {
+  const payload = event.payload || {};
+  const idx = typeof payload.assertion_index === "number" ? payload.assertion_index : null;
+  const total = typeof payload.assertion_total === "number" ? payload.assertion_total : null;
+  const assertionNote = idx && total ? ` (assertion ${idx} of ${total})` : "";
+  const title = typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : null;
+  const provider =
+    typeof payload.provider === "string" && payload.provider.trim()
+      ? formatProviderName(payload.provider.trim())
+      : "web sources";
+
+  switch (event.event_type) {
+    case "queued":
+      return { phase: "queued", detail: `Queued for live retrieval via ${provider}…` };
+    case "stage":
+      return { phase: "searching", detail: "Worker acquired job; preparing live search…" };
+    case "searching":
+      return { phase: "searching", detail: `Searching ${provider}${assertionNote}…` };
+    case "search_done": {
+      const count = typeof payload.result_count === "number" ? payload.result_count : 0;
+      return {
+        phase: "searching",
+        detail: `Search completed${assertionNote} (${count} candidate source${count === 1 ? "" : "s"}).`,
+      };
+    }
+    case "extracting":
+      return {
+        phase: "extracting",
+        detail: title ? `Extracting & archiving "${title.slice(0, 72)}"…` : "Extracting & archiving source text…",
+      };
+    case "archiving":
+      return {
+        phase: "extracting",
+        detail: "Verified immutable SHA-256 source text snapshot.",
+      };
+    case "evidence_added":
+      return {
+        phase: "extracting",
+        detail: title ? `Archived evidence passage from "${title.slice(0, 72)}".` : "Archived source evidence passage.",
+      };
+    case "evidence_scored": {
+      const stance = typeof payload.predicted_stance === "string" ? formatStanceLabel(payload.predicted_stance) : null;
+      return {
+        phase: "scoring",
+        detail: title
+          ? `Scored "${title.slice(0, 64)}"${stance ? ` (${stance})` : ""}.`
+          : "Scored source relevance and NLI stance.",
+      };
+    }
+    default:
+      return { phase: "scoring", detail: "Finalizing investigation assessment…" };
+  }
 }
 
 function formatRiskLabel(risk: MediaForensicsReport["overall_risk"]): string {
@@ -179,11 +264,23 @@ export default function InvestigationWorkspace() {
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(false);
+  const [liveProgress, setLiveProgress] = useState<{
+    claimId: string;
+    phase: LiveStreamPhase;
+    detail: string;
+  } | null>(null);
+  const [pollingFallbackClaim, setPollingFallbackClaim] = useState<string | null>(null);
+  const [openSnapshots, setOpenSnapshots] = useState<Record<string, boolean>>({});
+  const [snapshotsById, setSnapshotsById] = useState<Record<string, EvidenceSnapshot>>({});
+  const [snapshotLoadingById, setSnapshotLoadingById] = useState<Record<string, boolean>>({});
+  const [snapshotErrorById, setSnapshotErrorById] = useState<Record<string, string>>({});
+  const [copiedSnapshotId, setCopiedSnapshotId] = useState<string | null>(null);
 
   const mounted = useRef(false);
   const generation = useRef(0);
   const action = useRef(0);
   const controller = useRef<AbortController | null>(null);
+  const lastEventIdByClaimRef = useRef<Record<string, number>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const imagePreviewUrlRef = useRef<string | null>(null);
@@ -253,6 +350,13 @@ export default function InvestigationWorkspace() {
     setError("");
     setConnectionFailed(false);
     setNotice("");
+    setLiveProgress(null);
+    setPollingFallbackClaim(null);
+    setOpenSnapshots({});
+    setSnapshotsById({});
+    setSnapshotLoadingById({});
+    setSnapshotErrorById({});
+    setCopiedSnapshotId(null);
     window.history.replaceState(null, "", id ? `?investigation=${id}` : "/");
     if (!id) return;
     try {
@@ -313,43 +417,198 @@ export default function InvestigationWorkspace() {
 
   const currentId = current?.claim_id;
   const currentStage = current?.stage;
+  const isNonTerminalStage = Boolean(currentStage && ["queued", "retrieving"].includes(currentStage));
+  const forcePollingForCurrent = Boolean(currentId && pollingFallbackClaim === currentId);
+  const sseSupported =
+    typeof window !== "undefined" &&
+    typeof window.EventSource === "function" &&
+    typeof getInvestigationStreamUrl === "function";
+  const usingLiveSse = Boolean(isNonTerminalStage && sseSupported && !forcePollingForCurrent);
+
   useEffect(() => {
-    if (!currentId || !currentStage || !["queued", "retrieving"].includes(currentStage)) return;
+    if (!currentId || !isNonTerminalStage) return;
+    const claimId = currentId;
     const request = generation.current;
-    const polling = new AbortController();
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
     const active = () => !cancelled && mounted.current && request === generation.current;
-    async function poll() {
+
+    const canStream =
+      !forcePollingForCurrent &&
+      typeof window !== "undefined" &&
+      typeof window.EventSource === "function" &&
+      typeof getInvestigationStreamUrl === "function";
+
+    if (!canStream) {
+      const polling = new AbortController();
+      let timer: ReturnType<typeof setTimeout>;
+      async function poll() {
+        try {
+          const next = await api<Investigation>(
+            `/investigations/${claimId}`,
+            "GET",
+            undefined,
+            undefined,
+            polling.signal,
+          );
+          if (active()) {
+            setCurrent(next);
+            if (!["queued", "retrieving"].includes(next.stage)) {
+              setLiveProgress(null);
+              await refresh();
+              return;
+            }
+          }
+        } catch (e) {
+          if (active()) {
+            setError(`Unable to refresh progress right now. ${(e as Error).message}`);
+          }
+        }
+        if (active()) timer = setTimeout(poll, 2000);
+      }
+      timer = setTimeout(poll, 2000);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+        polling.abort();
+      };
+    }
+
+    const syncController = new AbortController();
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    let syncInFlight = false;
+    let syncPending = false;
+    let closedIntentionally = false;
+    let consecutiveErrors = 0;
+
+    const startAfter = lastEventIdByClaimRef.current[claimId] ?? 0;
+    const stream = new window.EventSource(getInvestigationStreamUrl(claimId, startAfter));
+
+    async function runAuthoritativeSync() {
+      if (!active()) return;
+      if (syncInFlight) {
+        syncPending = true;
+        return;
+      }
+      syncInFlight = true;
       try {
         const next = await api<Investigation>(
-          `/investigations/${currentId}`,
+          `/investigations/${claimId}`,
           "GET",
           undefined,
           undefined,
-          polling.signal,
+          syncController.signal,
         );
         if (active()) {
           setCurrent(next);
           if (!["queued", "retrieving"].includes(next.stage)) {
+            closedIntentionally = true;
+            stream.close();
+            setLiveProgress(null);
             await refresh();
             return;
           }
         }
-      } catch (e) {
-        if (active()) {
-          setError(`Unable to refresh progress right now. ${(e as Error).message}`);
+      } catch {
+        // Keep streaming silently; terminal sync or fallback polling will reconcile if needed.
+      } finally {
+        syncInFlight = false;
+        if (syncPending && active() && !closedIntentionally) {
+          syncPending = false;
+          void runAuthoritativeSync();
         }
       }
-      if (active()) timer = setTimeout(poll, 2000);
     }
-    timer = setTimeout(poll, 2000);
+
+    function scheduleProgressiveSync(immediate = false) {
+      if (!active()) return;
+      if (immediate) {
+        if (syncTimer) {
+          clearTimeout(syncTimer);
+          syncTimer = null;
+        }
+        void runAuthoritativeSync();
+        return;
+      }
+      if (syncTimer) return;
+      syncTimer = setTimeout(() => {
+        syncTimer = null;
+        void runAuthoritativeSync();
+      }, 180);
+    }
+
+    const handleEvent = (evt: Event) => {
+      if (!active() || closedIntentionally) return;
+      const msg = evt as MessageEvent;
+      if (typeof msg.data !== "string" || !msg.data.trim()) return;
+      consecutiveErrors = 0;
+
+      let parsed: InvestigationStreamEvent;
+      try {
+        parsed = JSON.parse(msg.data) as InvestigationStreamEvent;
+      } catch {
+        return;
+      }
+
+      const rawId =
+        typeof parsed.id === "number"
+          ? parsed.id
+          : msg.lastEventId
+            ? Number.parseInt(msg.lastEventId, 10)
+            : NaN;
+      if (Number.isFinite(rawId) && rawId > (lastEventIdByClaimRef.current[claimId] ?? 0)) {
+        lastEventIdByClaimRef.current[claimId] = rawId;
+      }
+
+      if (
+        parsed.event_type === "complete" ||
+        parsed.event_type === "partial" ||
+        parsed.event_type === "failed"
+      ) {
+        closedIntentionally = true;
+        stream.close();
+        scheduleProgressiveSync(true);
+        return;
+      }
+
+      const summary = describeStreamEvent(parsed);
+      setLiveProgress({
+        claimId,
+        phase: summary.phase,
+        detail: summary.detail,
+      });
+
+      if (
+        parsed.event_type === "search_done" ||
+        parsed.event_type === "evidence_added" ||
+        parsed.event_type === "evidence_scored"
+      ) {
+        scheduleProgressiveSync(false);
+      }
+    };
+
+    for (const eventName of STREAM_EVENT_NAMES) {
+      stream.addEventListener(eventName, handleEvent);
+    }
+    stream.onmessage = handleEvent;
+
+    stream.onerror = () => {
+      if (!active() || closedIntentionally) return;
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= 3) {
+        closedIntentionally = true;
+        stream.close();
+        setPollingFallbackClaim(claimId);
+      }
+    };
+
     return () => {
       cancelled = true;
-      clearTimeout(timer);
-      polling.abort();
+      closedIntentionally = true;
+      if (syncTimer) clearTimeout(syncTimer);
+      syncController.abort();
+      stream.close();
     };
-  }, [currentId, currentStage, refresh]);
+  }, [currentId, isNonTerminalStage, forcePollingForCurrent, refresh]);
 
   async function act(work: (active: () => boolean) => Promise<void>) {
     const request = generation.current;
@@ -435,6 +694,55 @@ export default function InvestigationWorkspace() {
       if (mounted.current) {
         setExportingFormat(null);
       }
+    }
+  }
+
+  async function loadSnapshot(claimId: string, evidenceId: string) {
+    const request = generation.current;
+    setSnapshotLoadingById(prev => ({ ...prev, [evidenceId]: true }));
+    setSnapshotErrorById(prev => {
+      const next = { ...prev };
+      delete next[evidenceId];
+      return next;
+    });
+    try {
+      const snap = await fetchEvidenceSnapshot(claimId, evidenceId, controller.current?.signal);
+      if (mounted.current && request === generation.current) {
+        setSnapshotsById(prev => ({ ...prev, [evidenceId]: snap }));
+      }
+    } catch (e) {
+      if (mounted.current && request === generation.current) {
+        setSnapshotErrorById(prev => ({
+          ...prev,
+          [evidenceId]: (e as Error).message || "Unable to load archived snapshot.",
+        }));
+      }
+    } finally {
+      if (mounted.current && request === generation.current) {
+        setSnapshotLoadingById(prev => ({ ...prev, [evidenceId]: false }));
+      }
+    }
+  }
+
+  function toggleSnapshot(claimId: string, evidenceId: string) {
+    const isCurrentlyOpen = Boolean(openSnapshots[evidenceId]);
+    const nextOpen = !isCurrentlyOpen;
+    setOpenSnapshots(prev => ({ ...prev, [evidenceId]: nextOpen }));
+    if (nextOpen && !snapshotsById[evidenceId] && !snapshotLoadingById[evidenceId]) {
+      void loadSnapshot(claimId, evidenceId);
+    }
+  }
+
+  async function copySnapshotHash(evidenceId: string, sha256: string) {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(sha256);
+      }
+      if (mounted.current) {
+        setCopiedSnapshotId(evidenceId);
+      }
+    } catch {
+      // Clipboard API may be restricted in non-HTTPS contexts; hash remains selectable in text.
     }
   }
 
@@ -1103,15 +1411,63 @@ export default function InvestigationWorkspace() {
                   </div>
                 )}
 
-              {["queued", "retrieving"].includes(current.stage) && (
-                <p role="status" className={styles.notice}>
-                  {current.stage === "queued"
+              {["queued", "retrieving"].includes(current.stage) && (() => {
+                const scopedProgress =
+                  liveProgress && liveProgress.claimId === current.claim_id ? liveProgress : null;
+                const activePhase: LiveStreamPhase =
+                  scopedProgress?.phase ?? (current.stage === "queued" ? "queued" : "searching");
+                const phaseOrder: readonly { key: LiveStreamPhase; label: string }[] = [
+                  { key: "searching", label: "Searching" },
+                  { key: "extracting", label: "Extracting & archiving" },
+                  { key: "scoring", label: "Scoring" },
+                ];
+                const rankMap: Record<LiveStreamPhase, number> = {
+                  queued: 0,
+                  searching: 1,
+                  extracting: 2,
+                  scoring: 3,
+                };
+                const currentRank = rankMap[activePhase];
+                const completedSearches = current.searches.filter(s => s.state === "complete").length;
+                const fallbackSummary =
+                  current.stage === "queued"
                     ? "Queued for live web retrieval…"
-                    : "Retrieving and analyzing source passages…"}{" "}
-                  ({current.searches.filter(s => s.state === "complete").length}/{current.assertions.length} assertions
-                  searched)
-                </p>
-              )}
+                    : "Retrieving and analyzing source passages…";
+                return (
+                  <div role="status" className={styles.liveBanner} data-testid="live-progress-banner">
+                    <div className={styles.liveHeaderRow}>
+                      <div className={styles.liveSteps} aria-label="Retrieval pipeline stage">
+                        {phaseOrder.map(step => {
+                          const stepRank = rankMap[step.key];
+                          const isStepActive = currentRank === stepRank;
+                          const isStepDone = currentRank > stepRank;
+                          return (
+                            <span
+                              key={step.key}
+                              className={`${styles.liveStep} ${
+                                isStepActive
+                                  ? styles.liveStepActive
+                                  : isStepDone
+                                    ? styles.liveStepDone
+                                    : ""
+                              }`}
+                            >
+                              {step.label}
+                            </span>
+                          );
+                        })}
+                      </div>
+                      <span className={styles.liveTransportPill}>
+                        {usingLiveSse ? "Live stream" : "Auto-refresh"}
+                      </span>
+                    </div>
+                    <p className={styles.liveDetailText}>
+                      {scopedProgress?.detail || fallbackSummary} ({completedSearches}/
+                      {current.assertions.length} assertions searched)
+                    </p>
+                  </div>
+                );
+              })()}
 
               {current.stage === "draft" || addingImageAssertion ? (
                 <>
@@ -1273,6 +1629,111 @@ export default function InvestigationWorkspace() {
                             Published: {evidence.publication_date || "Unlisted"} · Retrieved:{" "}
                             {date(evidence.retrieved_at)} · Ranker: {evidence.ranker}
                           </p>
+
+                          {evidence.snapshot_status === "archived" && evidence.snapshot_sha256 ? (() => {
+                            const isSnapshotOpen = Boolean(openSnapshots[evidence.id]);
+                            const loadedSnapshot = snapshotsById[evidence.id];
+                            const isLoadingSnapshot = Boolean(snapshotLoadingById[evidence.id]);
+                            const snapshotErr = snapshotErrorById[evidence.id];
+                            return (
+                              <div className={styles.snapshotSection}>
+                                <div className={styles.snapshotBar}>
+                                  <div className={styles.snapshotMetaGroup}>
+                                    <span className={styles.snapshotBadge}>
+                                      Archived · SHA-256 {evidence.snapshot_sha256.slice(0, 12)}…
+                                    </span>
+                                    {evidence.snapshot_captured_at && (
+                                      <span className={styles.snapshotTimestamp}>
+                                        Captured {date(evidence.snapshot_captured_at)}
+                                      </span>
+                                    )}
+                                    {typeof evidence.snapshot_byte_size === "number" && (
+                                      <span className={styles.snapshotTimestamp}>
+                                        · {formatBytes(evidence.snapshot_byte_size)}
+                                      </span>
+                                    )}
+                                    {evidence.snapshot_truncated && (
+                                      <span className={styles.snapshotTruncatedPill}>Truncated</span>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className={`${styles.secondary} ${styles.snapshotToggle}`}
+                                    aria-expanded={isSnapshotOpen}
+                                    onClick={() => toggleSnapshot(current.claim_id, evidence.id)}
+                                  >
+                                    {isSnapshotOpen ? "Hide snapshot" : "View snapshot"}
+                                  </button>
+                                </div>
+
+                                {isSnapshotOpen && (
+                                  <div
+                                    className={styles.snapshotDrawer}
+                                    role="region"
+                                    aria-label={`Archived snapshot for ${evidence.source_name}`}
+                                  >
+                                    {isLoadingSnapshot && (
+                                      <p className={styles.hint} style={{ margin: 0 }}>
+                                        Loading archived snapshot…
+                                      </p>
+                                    )}
+                                    {!isLoadingSnapshot && snapshotErr && (
+                                      <div className={styles.snapshotErrorRow}>
+                                        <span>{snapshotErr}</span>
+                                        <button
+                                          type="button"
+                                          className={`${styles.secondary} ${styles.snapshotToggle}`}
+                                          onClick={() => void loadSnapshot(current.claim_id, evidence.id)}
+                                        >
+                                          Retry snapshot
+                                        </button>
+                                      </div>
+                                    )}
+                                    {!isLoadingSnapshot && !snapshotErr && loadedSnapshot && (
+                                      <>
+                                        <div className={styles.snapshotHashRow}>
+                                          <code className={styles.snapshotHash}>
+                                            SHA-256: {loadedSnapshot.sha256}
+                                          </code>
+                                          <button
+                                            type="button"
+                                            className={`${styles.secondary} ${styles.snapshotCopyBtn}`}
+                                            onClick={() =>
+                                              void copySnapshotHash(evidence.id, loadedSnapshot.sha256)
+                                            }
+                                          >
+                                            {copiedSnapshotId === evidence.id ? "Copied" : "Copy SHA-256"}
+                                          </button>
+                                        </div>
+                                        <p className={styles.hint} style={{ margin: "6px 0 8px" }}>
+                                          Captured {date(loadedSnapshot.captured_at)} ·{" "}
+                                          {formatBytes(loadedSnapshot.byte_size)}
+                                          {loadedSnapshot.content_type
+                                            ? ` · ${loadedSnapshot.content_type}`
+                                            : ""}
+                                          {typeof loadedSnapshot.http_status === "number"
+                                            ? ` · HTTP ${loadedSnapshot.http_status}`
+                                            : ""}
+                                        </p>
+                                        {loadedSnapshot.truncated && (
+                                          <p className={styles.snapshotTruncatedNotice}>
+                                            Archived text was truncated at the workspace snapshot byte cap (
+                                            {formatBytes(loadedSnapshot.byte_size)}). The SHA-256 digest above
+                                            verifies this exact stored snapshot.
+                                          </p>
+                                        )}
+                                        <pre className={styles.snapshotText}>{loadedSnapshot.text}</pre>
+                                      </>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })() : (
+                            <div className={styles.snapshotUnavailableRow}>
+                              <span className={styles.snapshotUnavailable}>Snapshot unavailable</span>
+                            </div>
+                          )}
 
                           <div className={styles.row}>
                             <span style={{ fontSize: 13, fontWeight: 600 }}>Source relevance:</span>

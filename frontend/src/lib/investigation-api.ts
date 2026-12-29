@@ -44,6 +44,64 @@ export async function api<T>(path: string, method = "GET", body?: unknown, token
 
 export type ExportFormat = "markdown" | "json" | "pdf";
 
+export type SnapshotStatus = "archived" | "unavailable";
+
+export type EvidenceSnapshot = {
+  evidence_id: string;
+  claim_id: string;
+  status: "archived";
+  url: string;
+  final_url: string;
+  captured_at: string;
+  http_status: number | null;
+  content_type: string | null;
+  byte_size: number;
+  truncated: boolean;
+  sha256: string;
+  text: string;
+};
+
+export type InvestigationStreamEventType =
+  | "queued"
+  | "stage"
+  | "searching"
+  | "search_done"
+  | "extracting"
+  | "archiving"
+  | "evidence_added"
+  | "evidence_scored"
+  | "complete"
+  | "partial"
+  | "failed";
+
+export type InvestigationStreamEvent = {
+  id: number;
+  claim_id: string;
+  event_type: InvestigationStreamEventType;
+  stage: string;
+  created_at: string;
+  payload: Record<string, unknown>;
+};
+
+export function getInvestigationStreamUrl(claimId: string, after = 0): string {
+  const cursor = Number.isFinite(after) && after > 0 ? Math.floor(after) : 0;
+  return `${API_BASE}/api/investigations/${encodeURIComponent(claimId)}/stream?after=${cursor}`;
+}
+
+export async function fetchEvidenceSnapshot(
+  claimId: string,
+  evidenceId: string,
+  signal?: AbortSignal,
+): Promise<EvidenceSnapshot> {
+  return api<EvidenceSnapshot>(
+    `/investigations/${encodeURIComponent(claimId)}/evidence/${encodeURIComponent(evidenceId)}/snapshot`,
+    "GET",
+    undefined,
+    undefined,
+    signal,
+  );
+}
+
 export function getInvestigationExportUrl(claimId: string, format: ExportFormat = "markdown"): string {
   return `${API_BASE}/api/investigations/${encodeURIComponent(claimId)}/export?format=${encodeURIComponent(format)}`;
 }
@@ -239,6 +297,12 @@ export type Evidence = {
   publication_date: string | null; retrieved_at: string; retrieval_method: string;
   passage_kind: string; predicted_stance: string; effective_stance: string;
   classification_method: string; explanation: string; fixture: number; ranker: string; feedback: Feedback[];
+  snapshot_status?: SnapshotStatus;
+  snapshot_sha256?: string | null;
+  snapshot_captured_at?: string | null;
+  snapshot_byte_size?: number | null;
+  snapshot_truncated?: boolean;
+  snapshot_error?: string | null;
   source: {
     source_id: string; final_url: string; source_retrieved_at: string; extraction_method: string;
     extraction_status: string; extraction_error: string | null; content_hash: string | null;

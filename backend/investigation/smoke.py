@@ -83,6 +83,11 @@ def run(with_frontend=False):
                     assert report['stage'] == 'complete'
                     evidence = report['assertions'][0]['evidence'][0]
                     assert evidence['fixture'] == 1 and evidence['source']['extraction_status'] == 'offline'
+                    assert evidence['snapshot_status'] == 'unavailable'
+                    sse_response = client.get(f'/api/investigations/{identifier}/stream')
+                    assert sse_response.status_code == 200
+                    assert 'text/event-stream' in sse_response.headers.get('content-type', '')
+                    assert 'event: complete' in sse_response.text
                     assert client.get('/api/admin/evaluations').status_code == 403
                     assert client.get('/api/admin/evaluations', headers={'Authorization': 'Bearer ' + token}).status_code == 200
                     assert client.get('/api/sources/' + evidence['source']['source_id']).status_code == 200

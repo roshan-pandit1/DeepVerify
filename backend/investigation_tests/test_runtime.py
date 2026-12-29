@@ -44,7 +44,7 @@ def test_readiness_uses_stable_path_and_requires_current_migrations(tmp_path, mo
     assert not before['database']['initialized']
     assert 'migration required' in before['database']['status']
     migrate()
-    assert pilot.readiness()['database']['migrations'] == [1, 2, 3, 4, 5, 6, 7]
+    assert pilot.readiness()['database']['migrations'] == [1, 2, 3, 4, 5, 6, 7, 8]
     connection = sqlite3.connect(tmp_path / 'existing.db')
     assert connection.execute('SELECT value FROM untouched').fetchone()[0] == 'preserved'
     connection.close()

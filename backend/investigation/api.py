@@ -1,15 +1,18 @@
+import asyncio
 import hmac
 import json
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
 import anyio
-from fastapi import Body, FastAPI, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from . import controls, retrieval
 from .boundary import WorkspaceBoundary
+from .events import TERMINAL_EVENT_TYPES, emit_event, fetch_events_since, format_sse_frame
 from .export import export_filename, render_json_report, render_markdown_report, render_pdf_report
 from pydantic import BaseModel, Field, field_validator
 
@@ -19,9 +22,14 @@ from .ingestion import fetch_article
 from .memory import LexicalMemory, index_investigation, provider as memory_provider, related, validate_provider
 from .ranking import probe_features
 from .review import effective_stance, review
+from .snapshots import SnapshotPathError, read_snapshot_text
 from .stance import classifier as stance_classifier, validate_classifier
 from .store import connect, migrate, now, uid, rows, audit
 from .video_transcribe import extract_transcript_assertions, inspect_uploaded_image, transcribe_uploaded_media
+
+SSE_POLL_INTERVAL_SECONDS = 0.35
+SSE_HEARTBEAT_SECONDS = 12.0
+SSE_MAX_DURATION_SECONDS = 300.0
 
 
 @asynccontextmanager
@@ -37,7 +45,8 @@ async def lifespan(app):
 
 app = FastAPI(title='DeepVerify Investigation API', lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=[os.getenv('FRONTEND_URL', 'http://localhost:3000')],
-                   allow_methods=['GET', 'POST', 'PUT'], allow_headers=['Content-Type', 'Authorization'],
+                   allow_methods=['GET', 'POST', 'PUT'],
+                   allow_headers=['Content-Type', 'Authorization', 'Last-Event-ID', 'Cache-Control'],
                    expose_headers=['Content-Disposition'])
 app.add_middleware(WorkspaceBoundary)
 
@@ -364,6 +373,24 @@ def detail(claim_id: str):
                     s.date_method, s.content_hash, s.body_hash, s.error AS extraction_error
                     FROM source_passages p JOIN source_documents s ON s.id=p.source_id WHERE p.evidence_id=?''', (evidence['id'],)).fetchone()
                 evidence['source'] = dict(source) if source else None
+                snap = db.execute(
+                    'SELECT status, sha256, captured_at, byte_size, truncated, error_note FROM evidence_snapshots WHERE evidence_id=?',
+                    (evidence['id'],),
+                ).fetchone()
+                if snap and snap['status'] == 'archived' and snap['sha256']:
+                    evidence['snapshot_status'] = 'archived'
+                    evidence['snapshot_sha256'] = snap['sha256']
+                    evidence['snapshot_captured_at'] = snap['captured_at']
+                    evidence['snapshot_byte_size'] = int(snap['byte_size'] or 0)
+                    evidence['snapshot_truncated'] = bool(snap['truncated'])
+                    evidence['snapshot_error'] = None
+                else:
+                    evidence['snapshot_status'] = 'unavailable'
+                    evidence['snapshot_sha256'] = None
+                    evidence['snapshot_captured_at'] = snap['captured_at'] if snap else None
+                    evidence['snapshot_byte_size'] = None
+                    evidence['snapshot_truncated'] = False
+                    evidence['snapshot_error'] = snap['error_note'] if snap else None
         item['searches'] = rows(db, 'SELECT * FROM searches WHERE claim_id=? ORDER BY rowid', (claim_id,))
         item['result_failures'] = rows(db, 'SELECT f.* FROM search_result_failures f JOIN searches s ON s.id=f.search_id WHERE s.claim_id=? ORDER BY f.rowid', (claim_id,))
         item['audit'] = rows(db, 'SELECT * FROM audit_log_entries WHERE claim_id=? ORDER BY rowid', (claim_id,))
@@ -459,7 +486,146 @@ def run(claim_id: str, body: Optional[RunOptions] = Body(default=None)):
         db.execute("INSERT INTO investigation_jobs(claim_id,state) VALUES (?,'queued') ON CONFLICT(claim_id) DO UPDATE SET state='queued', owner=NULL, lease_until=0", (claim_id,))
         db.execute("UPDATE investigations SET stage='queued', error=NULL WHERE claim_id=?", (claim_id,))
         audit(db, claim_id, 'queued', f'Waiting for the separate investigation worker ({effective_provider}).')
+        emit_event(
+            db,
+            claim_id,
+            'queued',
+            'queued',
+            {
+                'phase': 'queued',
+                'provider': effective_provider,
+                'message': f'Queued for live web retrieval ({effective_provider}).',
+            },
+        )
     return detail(claim_id)
+
+
+@app.get('/api/investigations/{claim_id}/evidence/{evidence_id}/snapshot')
+def evidence_snapshot(claim_id: str, evidence_id: str):
+    with connect() as db:
+        require(db, claim_id)
+        snap = db.execute(
+            '''SELECT s.*
+               FROM evidence_snapshots s
+               JOIN evidence_items e ON e.id = s.evidence_id
+               JOIN assertions a ON a.id = e.assertion_id
+               WHERE a.claim_id = ? AND s.evidence_id = ?''',
+            (claim_id, evidence_id),
+        ).fetchone()
+    if not snap or snap['status'] != 'archived' or not snap['storage_relpath'] or not snap['sha256']:
+        raise HTTPException(404, 'Archived evidence snapshot not found')
+    try:
+        archived_text = read_snapshot_text(
+            snap['storage_relpath'],
+            expected_sha256=snap['sha256'],
+        )
+    except (SnapshotPathError, OSError):
+        raise HTTPException(404, 'Archived evidence snapshot file not found') from None
+    if archived_text is None:
+        raise HTTPException(404, 'Archived evidence snapshot file not found')
+    return {
+        'evidence_id': snap['evidence_id'],
+        'claim_id': snap['claim_id'],
+        'status': 'archived',
+        'url': snap['url'],
+        'final_url': snap['final_url'],
+        'captured_at': snap['captured_at'],
+        'http_status': snap['http_status'],
+        'content_type': snap['content_type'],
+        'byte_size': int(snap['byte_size'] or 0),
+        'truncated': bool(snap['truncated']),
+        'sha256': snap['sha256'],
+        'text': archived_text,
+    }
+
+
+@app.get('/api/investigations/{claim_id}/stream')
+async def stream_investigation(
+    claim_id: str,
+    request: Request,
+    after: Optional[int] = Query(default=None, ge=0),
+    last_event_id: Optional[str] = Header(default=None, alias='Last-Event-ID'),
+):
+    header_cursor = 0
+    if last_event_id is not None and last_event_id.strip() != '':
+        try:
+            header_cursor = int(last_event_id.strip())
+            if header_cursor < 0:
+                raise ValueError
+        except ValueError as exc:
+            raise HTTPException(422, 'Last-Event-ID must be a non-negative integer.') from exc
+    initial_cursor = max(header_cursor, after if after is not None else 0)
+
+    def _verify_exists() -> None:
+        with connect() as db:
+            require(db, claim_id)
+
+    await anyio.to_thread.run_sync(_verify_exists)
+
+    async def event_generator():
+        cursor = initial_cursor
+        started_at = time.monotonic()
+        last_activity_at = started_at
+        try:
+            while True:
+                if await request.is_disconnected():
+                    return
+                stage, batch, max_event_id = await anyio.to_thread.run_sync(
+                    fetch_events_since,
+                    claim_id,
+                    cursor,
+                )
+                if stage is None:
+                    return
+                saw_terminal = False
+                for ev in batch:
+                    cursor = ev['id']
+                    frame_payload = {
+                        'id': ev['id'],
+                        'claim_id': ev['claim_id'],
+                        'event_type': ev['event_type'],
+                        'stage': ev['stage'],
+                        'created_at': ev['created_at'],
+                        'payload': ev['payload'],
+                    }
+                    yield format_sse_frame(ev['id'], ev['event_type'], frame_payload)
+                    last_activity_at = time.monotonic()
+                    if ev['event_type'] in TERMINAL_EVENT_TYPES:
+                        saw_terminal = True
+                if saw_terminal:
+                    return
+                if not batch and stage in TERMINAL_EVENT_TYPES:
+                    if max_event_id == 0 and cursor == 0:
+                        synthetic = {
+                            'id': 0,
+                            'claim_id': claim_id,
+                            'event_type': stage,
+                            'stage': stage,
+                            'created_at': now(),
+                            'payload': {'phase': stage},
+                        }
+                        yield format_sse_frame(0, stage, synthetic)
+                    return
+                now_mono = time.monotonic()
+                if now_mono - started_at >= SSE_MAX_DURATION_SECONDS:
+                    yield 'retry: 1000\n: reconnect-max-lifetime\n\n'
+                    return
+                if now_mono - last_activity_at >= SSE_HEARTBEAT_SECONDS:
+                    yield ': keepalive\n\n'
+                    last_activity_at = now_mono
+                await asyncio.sleep(SSE_POLL_INTERVAL_SECONDS)
+        except asyncio.CancelledError:
+            return
+
+    return StreamingResponse(
+        event_generator(),
+        media_type='text/event-stream',
+        headers={
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no',
+        },
+    )
 
 
 @app.post('/api/evidence/{evidence_id}/feedback')

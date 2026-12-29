@@ -4,7 +4,8 @@ import json
 import time
 import os
 
-from . import retrieval, sources, budgets, diagnostics, controls
+from . import retrieval, sources, budgets, diagnostics, controls, snapshots
+from .events import emit_event, record_event
 from .memory import index_investigation, provider as memory_provider, validate_provider
 from .ranking import active_feature_version, extract_features, features, score
 from .review import update_assessments
@@ -30,6 +31,13 @@ def reserve(run_id=None):
         db.execute("UPDATE investigation_jobs SET state='running', owner=?, lease_until=?, attempts=attempts+1 WHERE claim_id=?", (owner, time.time() + LEASE_SECONDS, job['claim_id']))
         db.execute("UPDATE investigations SET stage='retrieving', error=NULL WHERE claim_id=?", (job['claim_id'],))
         audit(db, job['claim_id'], 'worker lease', 'Job acquired; completed assertion searches survive worker restarts.')
+        emit_event(
+            db,
+            job['claim_id'],
+            'stage',
+            'retrieving',
+            {'phase': 'starting', 'message': 'Worker acquired investigation job.'},
+        )
         return job['claim_id'], owner
 
 
@@ -51,7 +59,8 @@ def run_once(run_id=None):
         assertions = rows(db, 'SELECT * FROM assertions WHERE claim_id=? ORDER BY rowid', (claim_id,))
         workspace_limits = controls.policy(db)
         provider_name = db.execute('SELECT provider FROM investigations WHERE claim_id=?', (claim_id,)).fetchone()['provider']
-    for assertion in assertions:
+    total_assertions = len(assertions)
+    for assertion_idx, assertion in enumerate(assertions, start=1):
         search_id = uid()
         with connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -62,6 +71,20 @@ def run_once(run_id=None):
             db.execute("UPDATE searches SET state='interrupted', error='Worker interrupted; search retried' WHERE assertion_id=? AND state='running'", (assertion['id'],))
             db.execute('UPDATE investigation_jobs SET lease_until=? WHERE claim_id=?', (time.time() + LEASE_SECONDS, claim_id))
             db.execute('INSERT INTO searches VALUES (?,?,?,?,?,?,?,?)', (search_id, claim_id, assertion['id'], assertion['assertion_text'], provider_name, now(), 'running', None))
+            emit_event(
+                db,
+                claim_id,
+                'searching',
+                'retrieving',
+                {
+                    'phase': 'searching',
+                    'assertion_id': assertion['id'],
+                    'assertion_index': assertion_idx,
+                    'assertion_total': total_assertions,
+                    'provider': provider_name,
+                    'query': assertion['assertion_text'][:200],
+                },
+            )
         try:
             if len(assertions) > workspace_limits['assertions'] or len(assertion['assertion_text']) > workspace_limits['assertion_chars']:
                 raise controls.LimitExceeded('Stored assertions exceed the configured workspace input limits. Create a shorter investigation.', 422)
@@ -79,6 +102,21 @@ def run_once(run_id=None):
                 results = results[:limits['max_sources']]
             if not isinstance(results, list):
                 raise ValueError('invalid_results_collection')
+            record_event(
+                claim_id,
+                'search_done',
+                'retrieving',
+                {
+                    'phase': 'searching',
+                    'assertion_id': assertion['id'],
+                    'assertion_index': assertion_idx,
+                    'assertion_total': total_assertions,
+                    'provider': provider_name,
+                    'result_count': len(results),
+                    'state': 'complete',
+                },
+                owner=owner,
+            )
             succeeded, failures, seen = 0, 0, set()
             for index, item in enumerate(results):
                 operation = 'result_validation'
@@ -94,11 +132,26 @@ def run_once(run_id=None):
                                    (time.time() + LEASE_SECONDS, claim_id, owner))
                         exists = db.execute('''SELECT 1 FROM evidence_items e JOIN evidence_details d ON e.id=d.evidence_id
                                                WHERE e.assertion_id=? AND d.canonical_url=?''', (assertion['id'], url)).fetchone()
+                        active = db.execute('SELECT model_id FROM active_ranker WHERE singleton=1').fetchone()['model_id']
                     if exists:
                         seen.add(url)
                         succeeded += 1
                         continue
                     operation = 'source_processing'
+                    record_event(
+                        claim_id,
+                        'extracting',
+                        'retrieving',
+                        {
+                            'phase': 'extracting',
+                            'assertion_id': assertion['id'],
+                            'assertion_index': assertion_idx,
+                            'assertion_total': total_assertions,
+                            'url': url,
+                            'title': str(item.get('title') or '')[:160],
+                        },
+                        owner=owner,
+                    )
                     unavailable = None
                     if limits and not item['fixture']:
                         try:
@@ -106,40 +159,94 @@ def run_once(run_id=None):
                         except retrieval.Unavailable as exc:
                             unavailable = str(exc)
                     enriched = sources.enrich(item, assertion['assertion_text'], unavailable)
+                    evidence_id = uid()
+                    snapshot_record = snapshots.archive_enriched_source(
+                        evidence_id=evidence_id,
+                        claim_id=claim_id,
+                        canonical_url=url,
+                        enriched=enriched,
+                    )
+                    if snapshot_record['status'] == 'archived':
+                        record_event(
+                            claim_id,
+                            'archiving',
+                            'retrieving',
+                            {
+                                'phase': 'archiving',
+                                'assertion_id': assertion['id'],
+                                'evidence_id': evidence_id,
+                                'url': url,
+                                'sha256': snapshot_record['sha256'],
+                                'byte_size': snapshot_record['byte_size'],
+                                'truncated': bool(snapshot_record['truncated']),
+                            },
+                            owner=owner,
+                        )
                     operation = 'result_persistence'
-                    # One transaction per result: a failed insert rolls back its entire
-                    # evidence/source graph without poisoning later results or prior commits.
+                    # Run ONNX feature extraction and NLI classification outside the DB write lock
+                    feat_version = active_feature_version(active)
+                    x = extract_features(
+                        assertion['assertion_text'],
+                        enriched['passage'],
+                        enriched['publication_date'],
+                        feat_version,
+                        embedder=embedder,
+                    )
+                    rank, ranker = score(x, active)
+                    classification = stance_model.classify(assertion['assertion_text'], enriched['passage'], enriched['context'])
+                    has_sem = len(x) >= 6 and x[5] == 0.0
+                    classification = gate_stance_by_relevance(
+                        assertion['assertion_text'],
+                        enriched['passage'],
+                        classification,
+                        lexical_overlap=x[0],
+                        semantic_similarity=x[4] if has_sem else None,
+                        has_semantic=has_sem,
+                    )
+                    # One short transaction per result: a failed insert rolls back its entire
+                    # evidence/source/snapshot graph without poisoning later results or prior commits.
                     with connect() as db:
                         db.execute('BEGIN IMMEDIATE')
                         if not owned(db, claim_id, owner):
                             return True
-                        active = db.execute('SELECT model_id FROM active_ranker WHERE singleton=1').fetchone()['model_id']
-                        evidence_id = uid()
-                        feat_version = active_feature_version(active)
-                        x = extract_features(
-                            assertion['assertion_text'],
-                            enriched['passage'],
-                            enriched['publication_date'],
-                            feat_version,
-                            embedder=embedder,
-                        )
-                        rank, ranker = score(x, active)
-                        classification = stance_model.classify(assertion['assertion_text'], enriched['passage'], enriched['context'])
-                        has_sem = len(x) >= 6 and x[5] == 0.0
-                        classification = gate_stance_by_relevance(
-                            assertion['assertion_text'],
-                            enriched['passage'],
-                            classification,
-                            lexical_overlap=x[0],
-                            semantic_similarity=x[4] if has_sem else None,
-                            has_semantic=has_sem,
-                        )
                         db.execute('INSERT INTO evidence_items VALUES (?,?,?,?,?,?,?,?)',
                                    (evidence_id, assertion['id'], enriched['title'], enriched['url'], enriched['passage'], 'NEUTRAL', 0.0, now()))
                         db.execute('INSERT INTO evidence_details VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                                    (evidence_id, url, enriched['publication_date'], enriched['method'], enriched['kind'], rank,
                                     classification['stance'], classification['method'], classification['explanation'], int(enriched['fixture']), ranker, json.dumps(x)))
                         sources.persist(db, evidence_id, assertion['id'], enriched)
+                        snapshots.persist_snapshot(db, snapshot_record)
+                        emit_event(
+                            db,
+                            claim_id,
+                            'evidence_added',
+                            'retrieving',
+                            {
+                                'phase': 'extracting',
+                                'assertion_id': assertion['id'],
+                                'evidence_id': evidence_id,
+                                'title': str(enriched['title'] or '')[:160],
+                                'url': enriched['url'],
+                                'passage_kind': enriched['kind'],
+                                'snapshot_status': snapshot_record['status'],
+                                'snapshot_sha256': snapshot_record['sha256'],
+                            },
+                        )
+                        emit_event(
+                            db,
+                            claim_id,
+                            'evidence_scored',
+                            'retrieving',
+                            {
+                                'phase': 'scoring',
+                                'assertion_id': assertion['id'],
+                                'evidence_id': evidence_id,
+                                'title': str(enriched['title'] or '')[:160],
+                                'predicted_stance': classification['stance'],
+                                'classification_method': classification['method'],
+                                'relevance': round(float(rank), 4),
+                            },
+                        )
                     seen.add(url)
                     succeeded += 1
                 except Exception as exc:
@@ -166,11 +273,28 @@ def run_once(run_id=None):
             # Built-in provider availability messages are deliberately fixed/safe.
             error = str(exc) if isinstance(exc, retrieval.Unavailable) else f'Retrieval processing failed. Diagnostic {incident}; valid evidence is preserved.'
             with connect() as db:
+                db.execute('BEGIN IMMEDIATE')
                 if not owned(db, claim_id, owner):
                     return True
                 state = 'unavailable' if isinstance(exc, retrieval.Unavailable) else 'failed'
                 db.execute('UPDATE searches SET state=?, error=?, retrieved_at=? WHERE id=?', (state, error, now(), search_id))
                 audit(db, claim_id, 'retrieval failure', error)
+                emit_event(
+                    db,
+                    claim_id,
+                    'search_done',
+                    'retrieving',
+                    {
+                        'phase': 'searching',
+                        'assertion_id': assertion['id'],
+                        'assertion_index': assertion_idx,
+                        'assertion_total': total_assertions,
+                        'provider': provider_name,
+                        'result_count': 0,
+                        'state': state,
+                        'error': error,
+                    },
+                )
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
         if not owned(db, claim_id, owner):
@@ -187,6 +311,18 @@ def run_once(run_id=None):
         update_assessments(db, claim_id)
         audit(db, claim_id, 'assessment', 'Assertion-level sufficiency assessed separately from relevance ranking and source stance.')
         audit(db, claim_id, 'memory updated', f'{embedder.version}; stored assertions, searches, evidence and assessments. No model training.')
+        emit_event(
+            db,
+            claim_id,
+            stage,
+            stage,
+            {
+                'phase': stage,
+                'assertions_total': total_assertions,
+                'failed_assertions': int(failures),
+                'error': error,
+            },
+        )
     return True
 
 
