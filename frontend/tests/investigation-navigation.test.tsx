@@ -3,17 +3,31 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import InvestigationWorkspace from "../src/components/InvestigationWorkspace";
 import type { Investigation } from "../src/lib/investigation-api";
 
-const { api, createImageInvestigation, createVideoInvestigation, downloadInvestigationReport } = vi.hoisted(() => ({
+const {
+  api,
+  createImageInvestigation,
+  createVideoInvestigation,
+  downloadInvestigationReport,
+  fetchEvidenceSnapshot,
+  getInvestigationStreamUrl,
+} = vi.hoisted(() => ({
   api: vi.fn(),
   createImageInvestigation: vi.fn(),
   createVideoInvestigation: vi.fn(),
   downloadInvestigationReport: vi.fn(),
+  fetchEvidenceSnapshot: vi.fn(),
+  getInvestigationStreamUrl: vi.fn(
+    (claimId: string, after = 0) =>
+      `http://127.0.0.1:8000/api/investigations/${encodeURIComponent(claimId)}/stream?after=${after}`,
+  ),
 }));
 vi.mock("../src/lib/investigation-api", () => ({
   api,
   createImageInvestigation,
   createVideoInvestigation,
   downloadInvestigationReport,
+  fetchEvidenceSnapshot,
+  getInvestigationStreamUrl,
 }));
 
 function deferred<T>() {
@@ -38,12 +52,21 @@ function report(id: string, stage = "complete"): Investigation {
   };
 }
 
+const originalEventSource = (globalThis as { EventSource?: unknown }).EventSource;
+
 beforeEach(() => {
   window.history.replaceState(null, "", "/");
+  delete (globalThis as { EventSource?: unknown }).EventSource;
   api.mockReset();
   createImageInvestigation.mockReset();
   createVideoInvestigation.mockReset();
   downloadInvestigationReport.mockReset();
+  fetchEvidenceSnapshot.mockReset();
+  getInvestigationStreamUrl.mockClear();
+  getInvestigationStreamUrl.mockImplementation(
+    (claimId: string, after = 0) =>
+      `http://127.0.0.1:8000/api/investigations/${encodeURIComponent(claimId)}/stream?after=${after}`,
+  );
   api.mockImplementation((path: string) => {
     if (path === "/investigations") return Promise.resolve([report("A"), report("B")]);
     if (path === "/learning") {
@@ -61,7 +84,15 @@ beforeEach(() => {
     throw new Error(`Unexpected path ${path}`);
   });
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  if (originalEventSource !== undefined) {
+    (globalThis as { EventSource?: unknown }).EventSource = originalEventSource;
+  } else {
+    delete (globalThis as { EventSource?: unknown }).EventSource;
+  }
+});
 
 async function open() {
   render(<InvestigationWorkspace />);
@@ -751,5 +782,385 @@ describe("production workspace defaults and clean UI", () => {
     expect((screen.getByLabelText("Assertion 1") as HTMLTextAreaElement).value).toBe(
       "The Aurora Observatory opened in Oslo in 2024.",
     );
+  });
+});
+
+class MockEventSource {
+  static instances: MockEventSource[] = [];
+  url: string;
+  closed = false;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  private listeners: Record<string, Array<(event: Event) => void>> = {};
+
+  constructor(url: string) {
+    this.url = url;
+    MockEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, listener: (event: Event) => void) {
+    if (!this.listeners[type]) this.listeners[type] = [];
+    this.listeners[type].push(listener);
+  }
+
+  removeEventListener(type: string, listener: (event: Event) => void) {
+    this.listeners[type] = (this.listeners[type] || []).filter(fn => fn !== listener);
+  }
+
+  close() {
+    this.closed = true;
+  }
+
+  emit(eventType: string, id: number, payload: Record<string, unknown> = {}, stage = "retrieving") {
+    const data = JSON.stringify({
+      id,
+      claim_id: "A",
+      event_type: eventType,
+      stage,
+      created_at: "2026-01-01T00:00:01Z",
+      payload,
+    });
+    const evt = new MessageEvent(eventType, { data, lastEventId: String(id) });
+    for (const fn of this.listeners[eventType] || []) {
+      fn(evt);
+    }
+    if (!this.listeners[eventType]?.length && this.onmessage) {
+      this.onmessage(evt);
+    }
+  }
+
+  fail() {
+    if (this.onerror) {
+      this.onerror(new Event("error"));
+    }
+  }
+}
+
+describe("live SSE progress streaming and immutable evidence snapshots", () => {
+  beforeEach(() => {
+    MockEventSource.instances = [];
+    (globalThis as unknown as { EventSource: typeof MockEventSource }).EventSource = MockEventSource;
+  });
+
+  it("streams live stage transitions, progressively refreshes evidence, and closes EventSource on terminal event", async () => {
+    await open();
+    vi.useFakeTimers();
+
+    const retrievingWithEvidence: Investigation = {
+      ...report("A", "retrieving"),
+      assertions: [
+        {
+          id: "a1",
+          assertion_text: "The Aurora Observatory opened in Oslo in 2024.",
+          entity_names_json: JSON.stringify(["Aurora Observatory", "Oslo"]),
+          dates: JSON.stringify(["2024"]),
+          locations: JSON.stringify(["Oslo"]),
+          assessment: "insufficient evidence",
+          explanation: "Retrieving sources…",
+          evidence: [
+            {
+              id: "ev-live-1",
+              source_name: "Oslo Science Journal",
+              source_url: "https://example.org/oslo",
+              content_snippet: "The Aurora Observatory officially opened in Oslo in May 2024.",
+              publication_date: "2024-05-12",
+              retrieved_at: "2026-01-01T00:00:02Z",
+              retrieval_method: "duckduckgo-web",
+              passage_kind: "extracted article passage",
+              predicted_stance: "supporting",
+              effective_stance: "supporting",
+              classification_method: "local-nli-v1",
+              explanation: "Automated NLI prediction: supporting (confidence 0.992 >= 0.65).",
+              fixture: 0,
+              ranker: "baseline-v1",
+              feedback: [],
+              snapshot_status: "archived",
+              snapshot_sha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+              snapshot_captured_at: "2026-01-01T00:00:02Z",
+              snapshot_byte_size: 1536,
+              snapshot_truncated: false,
+              source: null,
+            },
+          ],
+        },
+      ],
+    };
+
+    const completedFinal: Investigation = {
+      ...retrievingWithEvidence,
+      stage: "complete",
+    };
+
+    let fetchCount = 0;
+    api.mockImplementation((path: string) => {
+      if (path === "/investigations/A") {
+        fetchCount += 1;
+        if (fetchCount === 1) return Promise.resolve(report("A", "queued"));
+        if (fetchCount === 2) return Promise.resolve(retrievingWithEvidence);
+        return Promise.resolve(completedFinal);
+      }
+      if (path === "/investigations") return Promise.resolve([completedFinal, report("B")]);
+      if (path === "/learning") {
+        return Promise.resolve({
+          status: "collecting reviewed feedback",
+          active_ranker: "baseline-v1",
+          effective_ranker: "baseline-v1",
+          approved_live_examples: 0,
+          memory: "local-onnx-v1",
+          stance: "local-nli-v1",
+          default_provider: "duckduckgo",
+          training: "Batch only",
+        });
+      }
+      throw new Error(`Unexpected path ${path}`);
+    });
+
+    await act(async () => click("A"));
+    expect(MockEventSource.instances).toHaveLength(1);
+    const es = MockEventSource.instances[0];
+    expect(es.url).toBe("http://127.0.0.1:8000/api/investigations/A/stream?after=0");
+    expect(screen.getByText("Live stream")).toBeTruthy();
+
+    // Stage 1: Searching
+    await act(async () => {
+      es.emit("searching", 2, { provider: "duckduckgo", assertion_index: 1, assertion_total: 1 });
+    });
+    expect(screen.getByTestId("live-progress-banner").textContent).toContain(
+      "Searching DuckDuckGo (assertion 1 of 1)",
+    );
+
+    // Stage 2: Extracting & archiving
+    await act(async () => {
+      es.emit("extracting", 3, { title: "Oslo Science Journal" });
+    });
+    expect(screen.getByTestId("live-progress-banner").textContent).toContain(
+      'Extracting & archiving "Oslo Science Journal"',
+    );
+
+    // Stage 3: Scoring -> triggers throttled progressive sync
+    await act(async () => {
+      es.emit("evidence_scored", 5, {
+        title: "Oslo Science Journal",
+        predicted_stance: "supporting",
+      });
+    });
+    expect(screen.getByTestId("live-progress-banner").textContent).toContain(
+      'Scored "Oslo Science Journal" (Supporting)',
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(screen.getByText("Oslo Science Journal ↗")).toBeTruthy();
+
+    // Stage 4: Terminal complete -> closes EventSource immediately and syncs final state
+    await act(async () => {
+      es.emit("complete", 6, { phase: "complete" }, "complete");
+    });
+    expect(es.closed).toBe(true);
+    expect(screen.getByText("complete")).toBeTruthy();
+    expect(screen.queryByTestId("live-progress-banner")).toBeNull();
+  });
+
+  it("closes active EventSource cleanly on claim switch and unmount", async () => {
+    await open();
+    api.mockImplementation((path: string) => {
+      if (path === "/investigations/A") return Promise.resolve(report("A", "retrieving"));
+      if (path === "/investigations/B") return Promise.resolve(report("B", "complete"));
+      if (path === "/investigations") return Promise.resolve([report("A", "retrieving"), report("B")]);
+      if (path === "/learning") {
+        return Promise.resolve({
+          status: "collecting reviewed feedback",
+          active_ranker: "baseline-v1",
+          effective_ranker: "baseline-v1",
+          approved_live_examples: 0,
+          memory: "local-onnx-v1",
+          stance: "local-nli-v1",
+          default_provider: "duckduckgo",
+          training: "Batch only",
+        });
+      }
+      throw new Error(`Unexpected path ${path}`);
+    });
+
+    await act(async () => click("A"));
+    expect(MockEventSource.instances).toHaveLength(1);
+    const firstStream = MockEventSource.instances[0];
+    expect(firstStream.closed).toBe(false);
+
+    // Switching to Claim B closes Claim A's stream
+    await act(async () => click("B"));
+    expect(firstStream.closed).toBe(true);
+
+    // Switching back to Claim A opens a new stream, and unmount closes it
+    await act(async () => click("A"));
+    expect(MockEventSource.instances).toHaveLength(2);
+    const secondStream = MockEventSource.instances[1];
+    expect(secondStream.closed).toBe(false);
+
+    cleanup();
+    expect(secondStream.closed).toBe(true);
+  });
+
+  it("falls back automatically to polling after 3 consecutive SSE errors without surfacing an error alert", async () => {
+    await open();
+    vi.useFakeTimers();
+
+    let callNum = 0;
+    api.mockImplementation((path: string) => {
+      if (path === "/investigations/A") {
+        callNum += 1;
+        return Promise.resolve(callNum === 1 ? report("A", "queued") : report("A", "complete"));
+      }
+      if (path === "/investigations") return Promise.resolve([report("A"), report("B")]);
+      if (path === "/learning") {
+        return Promise.resolve({
+          status: "collecting reviewed feedback",
+          active_ranker: "baseline-v1",
+          effective_ranker: "baseline-v1",
+          approved_live_examples: 0,
+          memory: "local-onnx-v1",
+          stance: "local-nli-v1",
+          default_provider: "duckduckgo",
+          training: "Batch only",
+        });
+      }
+      throw new Error(`Unexpected path ${path}`);
+    });
+
+    await act(async () => click("A"));
+    expect(MockEventSource.instances).toHaveLength(1);
+    const es = MockEventSource.instances[0];
+
+    await act(async () => {
+      es.fail();
+      es.fail();
+      es.fail();
+    });
+
+    expect(es.closed).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("Auto-refresh")).toBeTruthy();
+
+    // Polling timer takes over and completes cleanly at 2000ms
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(screen.getByText("complete")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("lazy-fetches archived evidence snapshot on click, displays SHA-256 and truncation notice, and handles errors", async () => {
+    await open();
+    const fullSha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const reportWithSnapshots: Investigation = {
+      ...report("SNAP-1", "complete"),
+      assertions: [
+        {
+          id: "sa1",
+          assertion_text: "The Aurora Observatory opened in Oslo in 2024.",
+          entity_names_json: JSON.stringify(["Aurora Observatory", "Oslo"]),
+          dates: JSON.stringify(["2024"]),
+          locations: JSON.stringify(["Oslo"]),
+          assessment: "insufficient evidence",
+          explanation: "Awaiting human review.",
+          evidence: [
+            {
+              id: "ev-arch",
+              source_name: "Nordic Archive Report",
+              source_url: "https://example.org/nordic-report",
+              content_snippet: "The Aurora Observatory opened in Oslo in May 2024.",
+              publication_date: "2024-05-12",
+              retrieved_at: "2026-01-01T00:00:00Z",
+              retrieval_method: "duckduckgo-web",
+              passage_kind: "extracted article passage",
+              predicted_stance: "supporting",
+              effective_stance: "supporting",
+              classification_method: "local-nli-v1",
+              explanation: "Automated NLI prediction: supporting (confidence 0.960 >= 0.65).",
+              fixture: 0,
+              ranker: "baseline-v1",
+              feedback: [],
+              snapshot_status: "archived",
+              snapshot_sha256: fullSha,
+              snapshot_captured_at: "2026-01-01T00:00:05Z",
+              snapshot_byte_size: 524288,
+              snapshot_truncated: true,
+              source: null,
+            },
+            {
+              id: "ev-unavail",
+              source_name: "Legacy Snippet Source",
+              source_url: "https://example.org/legacy",
+              content_snippet: "Snippet-only fallback entry.",
+              publication_date: null,
+              retrieved_at: "2026-01-01T00:00:00Z",
+              retrieval_method: "duckduckgo-web",
+              passage_kind: "search snippet fallback",
+              predicted_stance: "needing review",
+              effective_stance: "needing review",
+              classification_method: "local-nli-v1",
+              explanation: "Snippet fallback.",
+              fixture: 0,
+              ranker: "baseline-v1",
+              feedback: [],
+              snapshot_status: "unavailable",
+              snapshot_sha256: null,
+              source: null,
+            },
+          ],
+        },
+      ],
+    };
+
+    api.mockResolvedValueOnce(reportWithSnapshots);
+    click("A");
+    await screen.findByText("Nordic Archive Report ↗");
+
+    // Compact badge + Truncated pill + unavailable label render immediately with zero N+1 snapshot calls
+    expect(screen.getByText(`Archived · SHA-256 ${fullSha.slice(0, 12)}…`)).toBeTruthy();
+    expect(screen.getByText("Truncated")).toBeTruthy();
+    expect(screen.getByText("Snapshot unavailable")).toBeTruthy();
+    expect(fetchEvidenceSnapshot).not.toHaveBeenCalled();
+
+    // First click fails -> surfaces inline drawer error + Retry snapshot button
+    fetchEvidenceSnapshot.mockRejectedValueOnce(new Error("Snapshot disk read unavailable"));
+    fireEvent.click(screen.getByRole("button", { name: "View snapshot" }));
+    expect(fetchEvidenceSnapshot).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Snapshot disk read unavailable")).toBeTruthy();
+
+    // Retry succeeds -> displays full SHA-256, truncation notice, and immutable archived text
+    fetchEvidenceSnapshot.mockResolvedValueOnce({
+      evidence_id: "ev-arch",
+      claim_id: "SNAP-1",
+      status: "archived",
+      url: "https://example.org/nordic-report",
+      final_url: "https://example.org/nordic-report/final",
+      captured_at: "2026-01-01T00:00:05Z",
+      http_status: 200,
+      content_type: "text/html",
+      byte_size: 524288,
+      truncated: true,
+      sha256: fullSha,
+      text: "Immutable archived article text from Oslo Observatory opening ceremony in May 2024.",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry snapshot" }));
+    expect(fetchEvidenceSnapshot).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText(`SHA-256: ${fullSha}`)).toBeTruthy();
+    expect(
+      screen.getByText(/Archived text was truncated at the workspace snapshot byte cap/i),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/Immutable archived article text from Oslo Observatory opening ceremony/i),
+    ).toBeTruthy();
+
+    // Copy SHA-256 button updates feedback label
+    fireEvent.click(screen.getByRole("button", { name: "Copy SHA-256" }));
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeTruthy();
+
+    // Hide and re-open uses cached snapshot without refetching
+    fireEvent.click(screen.getByRole("button", { name: "Hide snapshot" }));
+    fireEvent.click(screen.getByRole("button", { name: "View snapshot" }));
+    expect(fetchEvidenceSnapshot).toHaveBeenCalledTimes(2);
   });
 });

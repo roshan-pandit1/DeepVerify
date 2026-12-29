@@ -171,6 +171,18 @@ def build_report_payload(
                     review_count += 1
 
             ev_url = str(ev.get('source_url') or '')
+            snap_sha = str(ev.get('snapshot_sha256') or '').strip()
+            snap_status = str(ev.get('snapshot_status') or '').strip().lower()
+            snapshot_meta: Optional[dict[str, Any]] = None
+            if snap_status == 'archived' and snap_sha:
+                snapshot_meta = {
+                    'status': 'archived',
+                    'sha256': snap_sha,
+                    'short_sha256': snap_sha[:12],
+                    'captured_at': ev.get('snapshot_captured_at'),
+                    'byte_size': int(ev['snapshot_byte_size']) if ev.get('snapshot_byte_size') is not None else None,
+                    'truncated': bool(ev.get('snapshot_truncated', False)),
+                }
             evidence_list.append({
                 'id': str(ev.get('id') or ''),
                 'title': str(ev.get('source_name') or 'Untitled source'),
@@ -185,6 +197,7 @@ def build_report_payload(
                 'publication_date': ev.get('publication_date'),
                 'retrieved_at': ev.get('retrieved_at'),
                 'snippet': str(ev.get('content_snippet') or ''),
+                'snapshot': snapshot_meta,
             })
 
         total_supports += supports
@@ -478,6 +491,15 @@ def render_markdown_report(investigation: dict[str, Any], **kwargs: Any) -> byte
             ])
             if ev['url']:
                 lines.append(f"   - **URL:** {ev['url']}")
+            snap = ev.get('snapshot')
+            if isinstance(snap, dict) and snap.get('sha256'):
+                snap_parts = [f"SHA-256 `{snap['sha256']}`"]
+                if snap.get('captured_at'):
+                    snap_parts.append(f"Captured: {snap['captured_at']}")
+                if snap.get('byte_size') is not None:
+                    trunc_note = ', truncated' if snap.get('truncated') else ''
+                    snap_parts.append(f"{snap['byte_size']} bytes{trunc_note}")
+                lines.append(f"   - **Archived Snapshot:** {' · '.join(snap_parts)}")
             if ev['explanation']:
                 lines.append(f"   - **Analysis:** {ev['explanation']}")
             if ev['snippet']:
@@ -796,6 +818,22 @@ def render_pdf_report(investigation: dict[str, Any], **kwargs: Any) -> bytes:
                 pdf.set_font('Helvetica', '', 8.2)
                 pdf.set_text_color(80, 100, 90)
                 pdf.write_wrapped(f"URL: {ev['url']}", h=4.4, indent=6, char_wrap=True)
+            snap = ev.get('snapshot')
+            if isinstance(snap, dict) and snap.get('sha256'):
+                snap_info = [f"SHA-256 {snap['sha256']}"]
+                if snap.get('captured_at'):
+                    snap_info.append(f"Captured: {snap['captured_at']}")
+                if snap.get('byte_size') is not None:
+                    trunc_note = ', truncated' if snap.get('truncated') else ''
+                    snap_info.append(f"{snap['byte_size']} B{trunc_note}")
+                pdf.set_font('Helvetica', '', 8.0)
+                pdf.set_text_color(72, 92, 82)
+                pdf.write_wrapped(
+                    f"Archived Snapshot: {' | '.join(snap_info)}",
+                    h=4.4,
+                    indent=6,
+                    char_wrap=True,
+                )
             if ev['snippet']:
                 snippet_clean = ' '.join(ev['snippet'].split())
                 pdf.set_font('Helvetica', 'I', 9)

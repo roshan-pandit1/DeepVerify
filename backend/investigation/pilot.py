@@ -83,7 +83,7 @@ def readiness(initialize=False, api_url=None, frontend_url=None):
         with connect() as db:
             has_migrations = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='investigation_migrations'").fetchone()
             result['database']['migrations'] = [r[0] for r in db.execute('SELECT version FROM investigation_migrations ORDER BY version')] if has_migrations else []
-            if 7 not in result['database']['migrations']:
+            if 8 not in result['database']['migrations']:
                 result['database']['initialized'] = False
                 result['database']['status'] = 'migration required; run readiness --initialize'
                 return redact(result)

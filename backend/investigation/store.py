@@ -22,6 +22,7 @@ def connect():
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys=ON')
     db.execute('PRAGMA journal_mode=WAL')
+    db.execute('PRAGMA busy_timeout=30000')
     try:
         with db:
             yield db
@@ -179,6 +180,31 @@ def migrate():
           segments_json TEXT NOT NULL,
           created_at TEXT NOT NULL,
           metadata_json TEXT);
+        CREATE TABLE IF NOT EXISTS investigation_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          claim_id TEXT NOT NULL REFERENCES investigations(claim_id) ON DELETE CASCADE,
+          event_type TEXT NOT NULL,
+          stage TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS investigation_events_claim_seq
+          ON investigation_events(claim_id, id);
+        CREATE TABLE IF NOT EXISTS evidence_snapshots (
+          evidence_id TEXT PRIMARY KEY REFERENCES evidence_items(id) ON DELETE CASCADE,
+          claim_id TEXT NOT NULL REFERENCES investigations(claim_id) ON DELETE CASCADE,
+          url TEXT NOT NULL,
+          final_url TEXT NOT NULL,
+          captured_at TEXT NOT NULL,
+          http_status INTEGER,
+          content_type TEXT,
+          byte_size INTEGER NOT NULL DEFAULT 0,
+          truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0, 1)),
+          sha256 TEXT,
+          storage_relpath TEXT,
+          status TEXT NOT NULL CHECK(status IN ('archived', 'unavailable')),
+          error_note TEXT);
+        CREATE INDEX IF NOT EXISTS evidence_snapshots_claim_idx
+          ON evidence_snapshots(claim_id);
         ''')
         transcript_cols = {r[1] for r in db.execute('PRAGMA table_info(media_transcripts)')}
         if 'metadata_json' not in transcript_cols:
@@ -190,6 +216,7 @@ def migrate():
         db.execute('INSERT OR IGNORE INTO investigation_migrations VALUES (5, ?)', (now(),))
         db.execute('INSERT OR IGNORE INTO investigation_migrations VALUES (6, ?)', (now(),))
         db.execute('INSERT OR IGNORE INTO investigation_migrations VALUES (7, ?)', (now(),))
+        db.execute('INSERT OR IGNORE INTO investigation_migrations VALUES (8, ?)', (now(),))
         from .controls import environment_policy
         db.execute('INSERT OR IGNORE INTO workspace_policy VALUES (1,?)', (json.dumps(environment_policy(), sort_keys=True),))
 
@@ -205,4 +232,4 @@ def rows(db, sql, args=()):
 
 if __name__ == '__main__':
     migrate()
-    print('Additive investigation migrations through 7 applied; existing records preserved.')
+    print('Additive investigation migrations through 8 applied; existing records preserved.')

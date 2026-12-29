@@ -12,6 +12,7 @@ IMAGE_ROUTE_PATH = '/api/investigations/image'
 VIDEO_MULTIPART_OVERHEAD_BYTES = 64 * 1024
 VIDEO_REQUEST_TIMEOUT_SECONDS = 180
 IMAGE_REQUEST_TIMEOUT_SECONDS = 60
+SSE_STREAM_TIMEOUT_SECONDS = 315
 
 
 class WorkspaceBoundary:
@@ -25,6 +26,11 @@ class WorkspaceBoundary:
         is_video_upload = scope.get('method') == 'POST' and route_path == VIDEO_ROUTE_PATH
         is_image_upload = scope.get('method') == 'POST' and route_path == IMAGE_ROUTE_PATH
         is_media_upload = is_video_upload or is_image_upload
+        is_sse_stream = (
+            scope.get('method') == 'GET'
+            and route_path.startswith('/api/investigations/')
+            and route_path.endswith('/stream')
+        )
         lease = None
         response_started = False
 
@@ -37,7 +43,12 @@ class WorkspaceBoundary:
         try:
             controls.authorize_scope(scope)
             upload_timeout = VIDEO_REQUEST_TIMEOUT_SECONDS if is_video_upload else IMAGE_REQUEST_TIMEOUT_SECONDS
-            lease_duration = upload_timeout + 30 if is_media_upload else 120
+            if is_media_upload:
+                lease_duration = upload_timeout + 30
+            elif is_sse_stream:
+                lease_duration = SSE_STREAM_TIMEOUT_SECONDS + 15
+            else:
+                lease_duration = 120
             lease, limits = await anyio.to_thread.run_sync(controls.admit_request, lease_duration)
             headers = dict(scope.get('headers', []))
             try:
@@ -112,7 +123,8 @@ class WorkspaceBoundary:
                     return await receive()
 
                 # Deadlines bound the request lease; network fetches also have their own bounds.
-                await asyncio.wait_for(self.app(scope, buffered_receive, tracked_send), 60)
+                request_timeout = SSE_STREAM_TIMEOUT_SECONDS if is_sse_stream else 60
+                await asyncio.wait_for(self.app(scope, buffered_receive, tracked_send), request_timeout)
         except controls.LimitExceeded as exc:
             await JSONResponse(
                 {'detail': str(exc)},
