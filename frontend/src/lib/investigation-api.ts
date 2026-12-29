@@ -13,7 +13,7 @@ async function parseErrorResponse(response: Response): Promise<never> {
     throw new Error(data.detail);
   }
   if (response.status === 413) {
-    throw new Error("Uploaded media exceeds the 50 MB size limit.");
+    throw new Error("Uploaded file exceeds the workspace size limit.");
   }
   if (response.status === 404) {
     throw new Error("The requested verification endpoint or record could not be found.");
@@ -153,6 +153,43 @@ export async function createVideoInvestigation(
   return response.json();
 }
 
+export type ImageInvestigationOptions = {
+  claimText?: string;
+  provider?: string;
+  signal?: AbortSignal;
+};
+
+export async function createImageInvestigation(
+  file: File,
+  options: ImageInvestigationOptions = {},
+  signal?: AbortSignal,
+): Promise<Investigation> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("provider", options.provider || "duckduckgo");
+  if (options.claimText && options.claimText.trim()) {
+    form.append("claim_text", options.claimText.trim());
+  }
+  const activeSignal = options.signal ?? signal;
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/api/investigations/image`, {
+      method: "POST",
+      body: form,
+      signal: activeSignal ? AbortSignal.any([activeSignal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw err;
+    }
+    throw new ApiConnectionError();
+  }
+  if (!response.ok) {
+    await parseErrorResponse(response);
+  }
+  return response.json();
+}
+
 export type TranscriptQualityMetadata = {
   task?: WhisperTask;
   language?: string | null;
@@ -171,7 +208,14 @@ export type ForensicSignal = {
   metric: number | null;
 };
 export type MediaForensicsMetadata = {
+  media_type?: "video" | "audio" | "image";
   format: string | null;
+  color_mode?: string | null;
+  camera_model?: string | null;
+  software?: string | null;
+  capture_date?: string | null;
+  exif_present?: boolean;
+  ai_signature?: string | null;
   video_codec: string | null;
   audio_codec: string | null;
   width: number | null;
@@ -184,6 +228,7 @@ export type MediaForensicsMetadata = {
 };
 export type MediaForensicsReport = {
   overall_risk: "low" | "medium" | "high" | "inconclusive";
+  media_type?: "video" | "audio" | "image";
   summary: string;
   metadata: MediaForensicsMetadata;
   signals: ForensicSignal[];
@@ -214,6 +259,7 @@ export type Investigation = Summary & {
   related: (Summary & { method: string; reuse: string; similarity?: number })[];
   input_type?: string;
   media_filename?: string;
+  claim_text?: string | null;
   transcript?: string;
   segments?: TranscriptSegment[];
   duration_seconds?: number;

@@ -3,13 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import InvestigationWorkspace from "../src/components/InvestigationWorkspace";
 import type { Investigation } from "../src/lib/investigation-api";
 
-const { api, createVideoInvestigation, downloadInvestigationReport } = vi.hoisted(() => ({
+const { api, createImageInvestigation, createVideoInvestigation, downloadInvestigationReport } = vi.hoisted(() => ({
   api: vi.fn(),
+  createImageInvestigation: vi.fn(),
   createVideoInvestigation: vi.fn(),
   downloadInvestigationReport: vi.fn(),
 }));
 vi.mock("../src/lib/investigation-api", () => ({
   api,
+  createImageInvestigation,
   createVideoInvestigation,
   downloadInvestigationReport,
 }));
@@ -39,6 +41,7 @@ function report(id: string, stage = "complete"): Investigation {
 beforeEach(() => {
   window.history.replaceState(null, "", "/");
   api.mockReset();
+  createImageInvestigation.mockReset();
   createVideoInvestigation.mockReset();
   downloadInvestigationReport.mockReset();
   api.mockImplementation((path: string) => {
@@ -619,6 +622,131 @@ describe("production workspace defaults and clean UI", () => {
     );
     expect((screen.getByLabelText("Assertion 2") as HTMLTextAreaElement).value).toBe(
       "Officials announced new training centers.",
+    );
+  });
+
+  it("supports Image File forensics upload (forensics-only and with optional claim) and renders image-specific metadata pills", async () => {
+    await open();
+    fireEvent.click(screen.getByRole("tab", { name: "Image File" }));
+    expect(screen.getByRole("tab", { name: "Image File" }).getAttribute("aria-selected")).toBe("true");
+
+    const imageInput = screen.getByLabelText(/Local image file/i) as HTMLInputElement;
+
+    // 20 MB client-side validation
+    const hugeImg = new File(["x"], "huge.png", { type: "image/png" });
+    Object.defineProperty(hugeImg, "size", { value: 21 * 1024 * 1024 });
+    fireEvent.change(imageInput, { target: { files: [hugeImg] } });
+    expect((await screen.findByRole("alert")).textContent).toContain("20 MB limit");
+    expect(createImageInvestigation).not.toHaveBeenCalled();
+
+    // 1. Forensics-only image upload (no claim text)
+    const photo = new File(["jpeg-bytes"], "press-photo.jpg", { type: "image/jpeg" });
+    fireEvent.change(imageInput, { target: { files: [photo] } });
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    const forensicsOnlyReport: Investigation = {
+      ...report("IMG-ONLY-1", "complete"),
+      input_type: "IMAGE",
+      media_filename: "press-photo.jpg",
+      forensics: {
+        overall_risk: "high",
+        media_type: "image",
+        summary:
+          "High-priority synthetic provenance or localized manipulation indicators detected (EXIF & AI Provenance). Forensic signals are investigative technical indicators, not definitive proof of authenticity or manipulation.",
+        metadata: {
+          media_type: "image",
+          format: "png",
+          color_mode: "RGB",
+          width: 1024,
+          height: 1024,
+          camera_model: null,
+          software: "Stable Diffusion",
+          exif_present: false,
+          ai_signature: "Stable Diffusion (parameters chunk)",
+          video_codec: null,
+          audio_codec: null,
+          fps: null,
+          duration_seconds: null,
+          encoder: "Stable Diffusion (parameters chunk)",
+          av_drift_ms: null,
+          sampled_frames: 1,
+        },
+        signals: [
+          {
+            category: "metadata",
+            name: "EXIF & AI Provenance",
+            status: "elevated",
+            detail: "Embedded metadata contains an explicit AI synthesis signature ('Stable Diffusion (parameters chunk)').",
+            metric: null,
+          },
+          {
+            category: "visual",
+            name: "Error Level Analysis (ELA)",
+            status: "normal",
+            detail: "Uniform recompression error distribution across image regions.",
+            metric: 1.45,
+          },
+        ],
+      },
+      assertions: [],
+    };
+
+    createImageInvestigation.mockResolvedValueOnce(forensicsOnlyReport);
+    fireEvent.click(screen.getByRole("button", { name: /Analyze image forensics/i }));
+
+    await screen.findByText(/ID: IMG-ONLY-1/);
+    expect(createImageInvestigation).toHaveBeenCalledWith(photo, {
+      provider: "duckduckgo",
+      claimText: undefined,
+    });
+
+    // Image-specific pills render cleanly without video-only FPS / Codecs / A/V Drift
+    expect(screen.getByText("High Risk")).toBeTruthy();
+    expect(screen.getByText(/1024×1024/)).toBeTruthy();
+    expect(screen.getByText("PNG")).toBeTruthy();
+    expect(screen.getByText("RGB")).toBeTruthy();
+    expect(screen.getByText("EXIF: Stripped")).toBeTruthy();
+    expect(screen.getByText("Stable Diffusion (parameters chunk)")).toBeTruthy();
+    expect(screen.queryByText("FPS:")).toBeNull();
+    expect(screen.queryByText("A/V Drift:")).toBeNull();
+    expect(screen.getByText(/Local image forensic inspection is complete/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Add claim assertion to fact-check/i })).toBeTruthy();
+
+    // 2. Image upload WITH optional accompanying claim text -> transitions to draft assertion editor
+    const captionedPhoto = new File(["jpeg-bytes"], "oslo.jpg", { type: "image/jpeg" });
+    fireEvent.change(imageInput, { target: { files: [captionedPhoto] } });
+    fireEvent.change(screen.getByLabelText(/Claim or caption to fact-check/i), {
+      target: { value: "The Aurora Observatory opened in Oslo in 2024." },
+    });
+
+    const draftImageReport: Investigation = {
+      ...forensicsOnlyReport,
+      claim_id: "IMG-CLAIM-2",
+      stage: "draft",
+      assertions: [
+        {
+          id: "ia1",
+          assertion_text: "The Aurora Observatory opened in Oslo in 2024.",
+          entity_names_json: JSON.stringify(["Aurora Observatory", "Oslo"]),
+          dates: JSON.stringify(["2024"]),
+          locations: JSON.stringify(["Oslo"]),
+          assessment: "insufficient evidence",
+          explanation: "Awaiting retrieval.",
+          evidence: [],
+        },
+      ],
+    };
+
+    createImageInvestigation.mockResolvedValueOnce(draftImageReport);
+    fireEvent.click(screen.getByRole("button", { name: /Analyze image & extract assertions/i }));
+
+    await screen.findByText(/ID: IMG-CLAIM-2/);
+    expect(createImageInvestigation).toHaveBeenLastCalledWith(captionedPhoto, {
+      provider: "duckduckgo",
+      claimText: "The Aurora Observatory opened in Oslo in 2024.",
+    });
+    expect((screen.getByLabelText("Assertion 1") as HTMLTextAreaElement).value).toBe(
+      "The Aurora Observatory opened in Oslo in 2024.",
     );
   });
 });

@@ -1,9 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import Image from "next/image";
 import Link from "next/link";
 import {
   api,
+  createImageInvestigation,
   createVideoInvestigation,
   downloadInvestigationReport,
   type Evidence,
@@ -17,7 +19,9 @@ import {
 import styles from "./InvestigationWorkspace.module.css";
 
 const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const ALLOWED_MEDIA_EXTENSIONS = [".mp4", ".mov", ".webm", ".mkv", ".mp3", ".wav", ".m4a"];
+const ALLOWED_IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif"];
 
 function labels(value: string) {
   return (JSON.parse(value) as string[]).join(", ") || "None detected";
@@ -159,7 +163,12 @@ export default function InvestigationWorkspace() {
   const [translateToEnglish, setTranslateToEnglish] = useState(false);
   const [videoLanguage, setVideoLanguage] = useState("auto");
   const [transcribing, setTranscribing] = useState(false);
-  const [inputType, setInputType] = useState<"text" | "url" | "video">("text");
+  const [imageFile, setImageFile] = useState<File | null>(null);
+  const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
+  const [imageClaimText, setImageClaimText] = useState("");
+  const [analyzingImage, setAnalyzingImage] = useState(false);
+  const [addingImageAssertion, setAddingImageAssertion] = useState(false);
+  const [inputType, setInputType] = useState<"text" | "url" | "video" | "image">("text");
   const [current, setCurrent] = useState<Investigation | null>(null);
   const [edits, setEdits] = useState<string[]>([]);
   const [history, setHistory] = useState<Summary[]>([]);
@@ -176,6 +185,23 @@ export default function InvestigationWorkspace() {
   const action = useRef(0);
   const controller = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const imagePreviewUrlRef = useRef<string | null>(null);
+
+  const updateImageSelection = useCallback((nextFile: File | null) => {
+    if (imagePreviewUrlRef.current && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(imagePreviewUrlRef.current);
+      imagePreviewUrlRef.current = null;
+    }
+    setImageFile(nextFile);
+    if (nextFile && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      const nextUrl = URL.createObjectURL(nextFile);
+      imagePreviewUrlRef.current = nextUrl;
+      setImagePreviewUrl(nextUrl);
+    } else {
+      setImagePreviewUrl(null);
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
     const [items, status] = await Promise.all([
@@ -201,6 +227,7 @@ export default function InvestigationWorkspace() {
     if (mounted.current && request === generation.current) {
       setCurrent(item);
       setEdits(item.assertions.map(a => a.assertion_text));
+      setAddingImageAssertion(false);
       setConnectionFailed(false);
       window.history.replaceState(null, "", `?investigation=${id}`);
     }
@@ -220,6 +247,8 @@ export default function InvestigationWorkspace() {
     setBusy(false);
     setExportingFormat(null);
     setTranscribing(false);
+    setAnalyzingImage(false);
+    setAddingImageAssertion(false);
     setLoading(Boolean(id));
     setError("");
     setConnectionFailed(false);
@@ -274,6 +303,10 @@ export default function InvestigationWorkspace() {
     return () => {
       cancelled = true;
       mounted.current = false;
+      if (imagePreviewUrlRef.current && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(imagePreviewUrlRef.current);
+        imagePreviewUrlRef.current = null;
+      }
       invalidate();
     };
   }, [navigate, refresh, invalidate]);
@@ -334,6 +367,7 @@ export default function InvestigationWorkspace() {
       if (active()) {
         setBusy(false);
         setTranscribing(false);
+        setAnalyzingImage(false);
       }
     }
   }
@@ -359,6 +393,29 @@ export default function InvestigationWorkspace() {
       return;
     }
     setVideoFile(selected);
+  }
+
+  function handleImageFileSelect(selected: File | null) {
+    setError("");
+    if (!selected) {
+      updateImageSelection(null);
+      return;
+    }
+    const lower = selected.name.toLowerCase();
+    const hasAllowedExt = ALLOWED_IMAGE_EXTENSIONS.some(ext => lower.endsWith(ext));
+    if (!hasAllowedExt) {
+      updateImageSelection(null);
+      if (imageInputRef.current) imageInputRef.current.value = "";
+      setError(`Unsupported image format. Allowed formats: ${ALLOWED_IMAGE_EXTENSIONS.join(", ")}.`);
+      return;
+    }
+    if (selected.size > MAX_IMAGE_BYTES) {
+      updateImageSelection(null);
+      if (imageInputRef.current) imageInputRef.current.value = "";
+      setError("Selected image exceeds the 20 MB limit. Choose a smaller image file.");
+      return;
+    }
+    updateImageSelection(selected);
   }
 
   async function handleExport(claimId: string, format: ExportFormat) {
@@ -491,6 +548,11 @@ export default function InvestigationWorkspace() {
               Extracting audio and transcribing locally...
             </div>
           )}
+          {analyzingImage && (
+            <div role="status" className={styles.notice}>
+              Running local image forensics (EXIF, ELA, sharpness, and noise-floor analysis)...
+            </div>
+          )}
           {notice && (
             <div role="status" className={styles.notice}>
               {notice}
@@ -502,6 +564,39 @@ export default function InvestigationWorkspace() {
             onSubmit={event => {
               event.preventDefault();
               const activeProvider = learning?.default_provider || "duckduckgo";
+              if (inputType === "image") {
+                if (!imageFile) {
+                  setError("Select an image file to inspect.");
+                  return;
+                }
+                if (imageFile.size > MAX_IMAGE_BYTES) {
+                  setError("Selected image exceeds the 20 MB limit. Choose a smaller image file.");
+                  return;
+                }
+                const trimmedClaim = imageClaimText.trim();
+                if (trimmedClaim.length > 0 && trimmedClaim.length < 5) {
+                  setError("Accompanying claim must contain at least 5 characters, or leave it blank.");
+                  return;
+                }
+                void act(async active => {
+                  setAnalyzingImage(true);
+                  const item = await createImageInvestigation(imageFile, {
+                    provider: activeProvider,
+                    claimText: trimmedClaim || undefined,
+                  });
+                  if (active()) {
+                    setCurrent(item);
+                    setEdits(item.assertions.map(a => a.assertion_text));
+                    setAddingImageAssertion(false);
+                    updateImageSelection(null);
+                    setImageClaimText("");
+                    if (imageInputRef.current) imageInputRef.current.value = "";
+                    window.history.replaceState(null, "", `?investigation=${item.claim_id}`);
+                  }
+                  await refresh();
+                });
+                return;
+              }
               if (inputType === "video") {
                 if (!videoFile) {
                   setError("Select a video or audio file to transcribe.");
@@ -581,9 +676,73 @@ export default function InvestigationWorkspace() {
               >
                 Video File
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inputType === "image"}
+                className={`${styles.tab} ${inputType === "image" ? styles.tabActive : ""}`}
+                onClick={() => {
+                  setError("");
+                  setInputType("image");
+                }}
+              >
+                Image File
+              </button>
             </div>
 
-            {inputType === "video" ? (
+            {inputType === "image" ? (
+              <>
+                <label htmlFor="image-upload">Local image file (up to 20 MB)</label>
+                <div className={styles.filePicker}>
+                  <input
+                    ref={imageInputRef}
+                    id="image-upload"
+                    type="file"
+                    accept=".jpg,.jpeg,.png,.webp,.bmp,.tiff,.tif"
+                    disabled={busy}
+                    onChange={e => handleImageFileSelect(e.target.files?.[0] ?? null)}
+                  />
+                  {imageFile && (
+                    <div className={styles.imagePreviewRow}>
+                      {imagePreviewUrl && (
+                        <Image
+                          src={imagePreviewUrl}
+                          alt={`Preview of ${imageFile.name}`}
+                          width={88}
+                          height={66}
+                          unoptimized
+                          className={styles.imagePreviewThumb}
+                        />
+                      )}
+                      <div className={styles.fileMeta} style={{ marginTop: 0 }}>
+                        {imageFile.name} · {(imageFile.size / (1024 * 1024)).toFixed(2)} MB
+                      </div>
+                    </div>
+                  )}
+                </div>
+                <label htmlFor="image-claim">Claim or caption to fact-check (optional)</label>
+                <textarea
+                  id="image-claim"
+                  value={imageClaimText}
+                  onChange={e => setImageClaimText(e.target.value)}
+                  maxLength={12000}
+                  rows={2}
+                  disabled={busy}
+                  placeholder="Optional: paste a caption or claim about this image to verify against live web sources…"
+                />
+                <p className={styles.hint}>
+                  Supported formats: JPEG, PNG, WebP, BMP, TIFF. Runs 100% local EXIF/XMP/AI-provenance inspection,
+                  JPEG Error Level Analysis (ELA), spatial focus consistency, and noise-floor dispersion.
+                </p>
+                <button disabled={busy || !imageFile} type="submit">
+                  {busy
+                    ? "Analyzing image…"
+                    : imageClaimText.trim()
+                      ? "Analyze image & extract assertions →"
+                      : "Analyze image forensics →"}
+                </button>
+              </>
+            ) : inputType === "video" ? (
               <>
                 <label htmlFor="video-upload">Local video or audio file (up to 50 MB)</label>
                 <div className={styles.filePicker}>
@@ -722,69 +881,99 @@ export default function InvestigationWorkspace() {
                   : ""}
               </p>
 
-              {current.forensics && (
-                <section className={styles.forensicsCard} aria-label="Media forensics">
-                  <div className={styles.forensicsHeader}>
-                    <h3 className={styles.forensicsTitle}>Media Forensics</h3>
-                    <span className={riskBadgeClass(current.forensics.overall_risk)}>
-                      {formatRiskLabel(current.forensics.overall_risk)}
-                    </span>
-                  </div>
-                  <p className={styles.forensicsSummary}>{current.forensics.summary}</p>
+              {current.forensics && (() => {
+                const fMeta = current.forensics.metadata;
+                const isImageForensics =
+                  current.forensics.media_type === "image" ||
+                  fMeta.media_type === "image" ||
+                  current.input_type === "IMAGE";
+                return (
+                  <section className={styles.forensicsCard} aria-label="Media forensics">
+                    <div className={styles.forensicsHeader}>
+                      <h3 className={styles.forensicsTitle}>Media Forensics</h3>
+                      <span className={riskBadgeClass(current.forensics.overall_risk)}>
+                        {formatRiskLabel(current.forensics.overall_risk)}
+                      </span>
+                    </div>
+                    <p className={styles.forensicsSummary}>{current.forensics.summary}</p>
 
-                  <div className={styles.techMetaBar}>
-                    <span className={styles.techMetaItem}>
-                      <strong>Resolution:</strong>
-                      {current.forensics.metadata.width && current.forensics.metadata.height
-                        ? `${current.forensics.metadata.width}×${current.forensics.metadata.height}`
-                        : "Audio only"}
-                    </span>
-                    {current.forensics.metadata.fps !== null && (
+                    <div className={styles.techMetaBar}>
                       <span className={styles.techMetaItem}>
-                        <strong>FPS:</strong>
-                        {current.forensics.metadata.fps}
+                        <strong>Resolution:</strong>
+                        {fMeta.width && fMeta.height
+                          ? `${fMeta.width}×${fMeta.height}`
+                          : isImageForensics
+                            ? "Unlisted"
+                            : "Audio only"}
                       </span>
-                    )}
-                    <span className={styles.techMetaItem}>
-                      <strong>Codecs:</strong>
-                      {[current.forensics.metadata.video_codec, current.forensics.metadata.audio_codec]
-                        .filter(Boolean)
-                        .join(" / ") || "Unlisted"}
-                    </span>
-                    <span className={styles.techMetaItem}>
-                      <strong>Encoder:</strong>
-                      {current.forensics.metadata.encoder || "Unlisted"}
-                    </span>
-                    {current.forensics.metadata.av_drift_ms !== null && (
-                      <span className={styles.techMetaItem}>
-                        <strong>A/V Drift:</strong>
-                        {current.forensics.metadata.av_drift_ms.toFixed(1)} ms
-                      </span>
-                    )}
-                    {current.forensics.metadata.sampled_frames > 0 && (
-                      <span className={styles.techMetaItem}>
-                        <strong>Frames:</strong>
-                        {current.forensics.metadata.sampled_frames} sampled
-                      </span>
-                    )}
-                  </div>
+                      {isImageForensics ? (
+                        <>
+                          <span className={styles.techMetaItem}>
+                            <strong>Format:</strong>
+                            {fMeta.format ? fMeta.format.toUpperCase() : "Unlisted"}
+                          </span>
+                          <span className={styles.techMetaItem}>
+                            <strong>Color Mode:</strong>
+                            {fMeta.color_mode || "RGB"}
+                          </span>
+                          <span className={styles.techMetaItem}>
+                            <strong>Camera:</strong>
+                            {fMeta.camera_model || (fMeta.exif_present ? "Unlisted" : "EXIF: Stripped")}
+                          </span>
+                          <span className={styles.techMetaItem}>
+                            <strong>Software:</strong>
+                            {fMeta.ai_signature || fMeta.software || "Unlisted"}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          {fMeta.fps !== null && (
+                            <span className={styles.techMetaItem}>
+                              <strong>FPS:</strong>
+                              {fMeta.fps}
+                            </span>
+                          )}
+                          <span className={styles.techMetaItem}>
+                            <strong>Codecs:</strong>
+                            {[fMeta.video_codec, fMeta.audio_codec].filter(Boolean).join(" / ") || "Unlisted"}
+                          </span>
+                          <span className={styles.techMetaItem}>
+                            <strong>Encoder:</strong>
+                            {fMeta.encoder || "Unlisted"}
+                          </span>
+                          {fMeta.av_drift_ms !== null && (
+                            <span className={styles.techMetaItem}>
+                              <strong>A/V Drift:</strong>
+                              {fMeta.av_drift_ms.toFixed(1)} ms
+                            </span>
+                          )}
+                          {fMeta.sampled_frames > 0 && (
+                            <span className={styles.techMetaItem}>
+                              <strong>Frames:</strong>
+                              {fMeta.sampled_frames} sampled
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
 
-                  <div className={styles.signalList}>
-                    {current.forensics.signals.map((sig, idx) => (
-                      <div key={`${sig.category}-${sig.name}-${idx}`} className={styles.signalRow}>
-                        <div className={styles.signalTop}>
-                          <div className={styles.signalTitleGroup}>
-                            <span className={styles.categoryTag}>{formatSignalCategory(sig.category)}</span>
-                            <span className={styles.signalName}>{sig.name}</span>
+                    <div className={styles.signalList}>
+                      {current.forensics.signals.map((sig, idx) => (
+                        <div key={`${sig.category}-${sig.name}-${idx}`} className={styles.signalRow}>
+                          <div className={styles.signalTop}>
+                            <div className={styles.signalTitleGroup}>
+                              <span className={styles.categoryTag}>{formatSignalCategory(sig.category)}</span>
+                              <span className={styles.signalName}>{sig.name}</span>
+                            </div>
+                            <span className={signalStatusClass(sig.status)}>{formatSignalStatus(sig.status)}</span>
                           </div>
-                          <span className={signalStatusClass(sig.status)}>{formatSignalStatus(sig.status)}</span>
+                          <p className={styles.signalDetail}>{sig.detail}</p>
                         </div>
-                        <p className={styles.signalDetail}>{sig.detail}</p>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              )}
+                      ))}
+                    </div>
+                  </section>
+                );
+              })()}
 
               {current.transcript && (() => {
                 const detectedLanguage = current.language ?? current.transcript_quality?.language ?? null;
@@ -915,7 +1104,7 @@ export default function InvestigationWorkspace() {
                 </p>
               )}
 
-              {current.stage === "draft" ? (
+              {current.stage === "draft" || addingImageAssertion ? (
                 <>
                   <p>
                     Review and refine the assertions below before running live search. Split compound claims so each
@@ -934,10 +1123,17 @@ export default function InvestigationWorkspace() {
                       <button
                         type="button"
                         className={styles.secondary}
-                        disabled={edits.length === 1}
-                        onClick={() => setEdits(edits.filter((_, n) => n !== i))}
+                        disabled={edits.length === 1 && !addingImageAssertion}
+                        onClick={() => {
+                          if (edits.length === 1 && addingImageAssertion) {
+                            setAddingImageAssertion(false);
+                            setEdits([]);
+                            return;
+                          }
+                          setEdits(edits.filter((_, n) => n !== i));
+                        }}
                       >
-                        Remove
+                        {edits.length === 1 && addingImageAssertion ? "Cancel" : "Remove"}
                       </button>
                     </div>
                   ))}
@@ -952,13 +1148,16 @@ export default function InvestigationWorkspace() {
                     </button>
                     <button
                       type="button"
-                      disabled={busy || edits.some(x => x.trim().length < 5)}
+                      disabled={busy || edits.length === 0 || edits.some(x => x.trim().length < 5)}
                       onClick={() =>
                         void act(async active => {
                           await api(`/investigations/${current.claim_id}/assertions`, "PUT", { assertions: edits });
                           if (!active()) return;
                           await api(`/investigations/${current.claim_id}/run`, "POST");
-                          if (active()) await load(current.claim_id);
+                          if (active()) {
+                            setAddingImageAssertion(false);
+                            await load(current.claim_id);
+                          }
                           await refresh();
                         })
                       }
@@ -967,6 +1166,24 @@ export default function InvestigationWorkspace() {
                     </button>
                   </div>
                 </>
+              ) : current.input_type === "IMAGE" && current.assertions.length === 0 ? (
+                <div className={styles.forensicsOnlyBox}>
+                  <p>
+                    Local image forensic inspection is complete. No textual claim was attached for web fact-checking,
+                    and you can export the full forensic report above in Markdown, JSON, or PDF.
+                  </p>
+                  <button
+                    type="button"
+                    className={styles.secondary}
+                    disabled={busy}
+                    onClick={() => {
+                      setEdits([""]);
+                      setAddingImageAssertion(true);
+                    }}
+                  >
+                    Add claim assertion to fact-check
+                  </button>
+                </div>
               ) : (
                 current.assertions.map((assertion, i) => (
                   <article key={assertion.id} className={styles.assertion}>

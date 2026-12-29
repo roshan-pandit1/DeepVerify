@@ -21,7 +21,7 @@ from .ranking import probe_features
 from .review import effective_stance, review
 from .stance import classifier as stance_classifier, validate_classifier
 from .store import connect, migrate, now, uid, rows, audit
-from .video_transcribe import extract_transcript_assertions, transcribe_uploaded_media
+from .video_transcribe import extract_transcript_assertions, inspect_uploaded_image, transcribe_uploaded_media
 
 
 @asynccontextmanager
@@ -238,6 +238,78 @@ async def create_from_video(
     return await anyio.to_thread.run_sync(_persist_video_investigation)
 
 
+@app.post('/api/investigations/image', status_code=201)
+async def create_from_image(
+    file: UploadFile = File(...),
+    claim_text: Optional[str] = Form(default=None),
+    provider: Optional[ProviderChoice] = Form(default=None),
+):
+    selected_provider = provider or retrieval.default_provider()
+    limits = await anyio.to_thread.run_sync(controls.admit_submission)
+    embedder = await anyio.to_thread.run_sync(memory_provider)
+    cleaned_claim = (claim_text or '').strip()
+
+    assertions: list[str] = []
+    if cleaned_claim:
+        if len(cleaned_claim) < 5:
+            raise HTTPException(422, 'Accompanying claim must contain at least 5 characters, or leave it blank for forensics-only inspection.')
+        if len(cleaned_claim) > limits['claim_chars']:
+            raise HTTPException(422, 'Input exceeds the configured claim character limit.')
+        try:
+            assertions = extract(cleaned_claim)
+            if len(assertions) > limits['assertions'] or any(len(x) > limits['assertion_chars'] for x in assertions):
+                raise ValueError('Extracted assertions exceed the configured workspace input limits.')
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    inspection = await inspect_uploaded_image(file)
+
+    def _persist_image_investigation():
+        claim_id = uid()
+        display_name = inspection['filename']
+        forensics = inspection['forensics']
+        has_claim = bool(cleaned_claim)
+        stage = 'draft' if has_claim else 'complete'
+        claim_status = 'EXTRACTED' if has_claim else 'COMPLETED'
+        memory_text = cleaned_claim if has_claim else f'Image forensics: {display_name}'
+
+        with connect() as db:
+            db.execute(
+                'INSERT INTO claims VALUES (?,?,?,?,?,?,?)',
+                (claim_id, display_name, 'IMAGE', cleaned_claim, claim_status, now(), now()),
+            )
+            db.execute(
+                'INSERT INTO investigations VALUES (?,?,?,?,?,?,?)',
+                (claim_id, stage, selected_provider, None, embedder.version, memory_text, now()),
+            )
+            db.execute(
+                'INSERT OR REPLACE INTO media_forensics VALUES (?,?,?,?)',
+                (claim_id, forensics.get('overall_risk', 'inconclusive'), json.dumps(forensics, sort_keys=True), now()),
+            )
+            if assertions:
+                add_assertions(db, claim_id, assertions)
+            index_investigation(db, claim_id, embedder)
+            meta = forensics.get('metadata') or {}
+            audit(
+                db,
+                claim_id,
+                'image forensics',
+                f"Local image forensics completed ({display_name}, "
+                f"{meta.get('width', '?')}x{meta.get('height', '?')} {str(meta.get('format') or '').upper()}, "
+                f"risk={forensics.get('overall_risk', 'inconclusive')}).",
+            )
+            if assertions:
+                audit(
+                    db,
+                    claim_id,
+                    'extraction',
+                    f'{len(assertions)} editable assertion candidate(s) extracted from accompanying image claim.',
+                )
+        return detail(claim_id)
+
+    return await anyio.to_thread.run_sync(_persist_image_investigation)
+
+
 @app.get('/api/investigations')
 def history():
     with connect() as db:
@@ -257,6 +329,9 @@ def detail(claim_id: str):
             elif claim_row['input_type'] == 'VIDEO':
                 item['media_filename'] = claim_row['raw_input']
                 item['transcript'] = claim_row['normalized_text'] or item['memory_text']
+            elif claim_row['input_type'] == 'IMAGE':
+                item['media_filename'] = claim_row['raw_input']
+                item['claim_text'] = claim_row['normalized_text'] or None
         transcript_row = db.execute(
             'SELECT duration_seconds, segments_json, metadata_json FROM media_transcripts WHERE claim_id=?',
             (claim_id,),
@@ -340,12 +415,19 @@ def edit(claim_id: str, body: Edits):
         limits = controls.policy(db)
         if len(body.assertions) > limits['assertions'] or any(len(x) > limits['assertion_chars'] for x in body.assertions):
             raise HTTPException(422, 'Assertions exceed the configured workspace input limits.')
-        if require(db, claim_id)['stage'] != 'draft':
+        inv = require(db, claim_id)
+        has_searches = bool(db.execute('SELECT 1 FROM searches WHERE claim_id=?', (claim_id,)).fetchone())
+        has_assertions = bool(db.execute('SELECT 1 FROM assertions WHERE claim_id=?', (claim_id,)).fetchone())
+        can_attach_initial_assertions = inv['stage'] == 'complete' and not has_searches and not has_assertions
+        if inv['stage'] != 'draft' and not can_attach_initial_assertions:
             raise HTTPException(409, 'Assertions are locked after retrieval starts. Create a new investigation to revise them.')
         db.execute('DELETE FROM assertion_details WHERE assertion_id IN (SELECT id FROM assertions WHERE claim_id=?)', (claim_id,))
         db.execute('DELETE FROM assertions WHERE claim_id=?', (claim_id,))
         add_assertions(db, claim_id, body.assertions)
-        db.execute('UPDATE investigations SET memory_version=?, memory_text=? WHERE claim_id=?', (embedder.version, ' '.join(body.assertions), claim_id))
+        db.execute(
+            "UPDATE investigations SET stage='draft', memory_version=?, memory_text=? WHERE claim_id=?",
+            (embedder.version, ' '.join(body.assertions), claim_id),
+        )
         index_investigation(db, claim_id, embedder)
         audit(db, claim_id, 'assertions edited', f'{len(body.assertions)} editable assertion candidates saved.')
     return detail(claim_id)

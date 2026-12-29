@@ -80,8 +80,17 @@ def _bucket_stance(stance: Optional[str]) -> str:
     return 'neutral_or_unverified'
 
 
-def _derive_overall_assessment(stage: str, assertions: list[dict[str, Any]]) -> str:
+def _derive_overall_assessment(
+    stage: str,
+    assertions: list[dict[str, Any]],
+    *,
+    input_type: str = 'TEXT',
+    forensics: Optional[dict[str, Any]] = None,
+) -> str:
     if not assertions:
+        if input_type == 'IMAGE' and isinstance(forensics, dict):
+            risk = str(forensics.get('overall_risk') or 'inconclusive').lower()
+            return f'forensics inspected ({risk} risk)'
         return 'pending retrieval' if stage in ('draft', 'queued', 'retrieving') else 'insufficient evidence'
     assessments = [(a.get('assessment') or 'insufficient evidence').strip().lower() for a in assertions]
     has_supported = any(a == 'supported' for a in assessments)
@@ -116,7 +125,9 @@ def build_report_payload(
     provider = str(investigation.get('provider') or 'unknown')
     created_at = str(investigation.get('created_at') or '')
     raw_input = investigation.get('raw_input')
-    media_filename = investigation.get('media_filename') or (raw_input if input_type == 'VIDEO' else None)
+    media_filename = investigation.get('media_filename') or (
+        raw_input if input_type in ('VIDEO', 'IMAGE') else None
+    )
     source_url = investigation.get('source_url') or (raw_input if input_type == 'URL' else None)
 
     raw_assertions = investigation.get('assertions') or []
@@ -237,11 +248,16 @@ def build_report_payload(
             'segments': formatted_segments,
         }
 
-    overall = _derive_overall_assessment(stage, hydrated_assertions)
+    overall = _derive_overall_assessment(
+        stage,
+        hydrated_assertions,
+        input_type=input_type,
+        forensics=forensics_payload,
+    )
 
     source_reference = (
         media_filename
-        if input_type == 'VIDEO'
+        if input_type in ('VIDEO', 'IMAGE')
         else source_url
         if input_type == 'URL'
         else (str(raw_input) if raw_input else str(investigation.get('memory_text') or ''))
@@ -334,28 +350,58 @@ def render_markdown_report(investigation: dict[str, Any], **kwargs: Any) -> byte
             '',
         ])
         meta = forensics.get('metadata') or {}
+        is_image_report = (
+            forensics.get('media_type') == 'image'
+            or (isinstance(meta, dict) and meta.get('media_type') == 'image')
+            or report['input_type'] == 'IMAGE'
+        )
         if isinstance(meta, dict):
-            resolution = (
-                f"{meta['width']}x{meta['height']}"
-                if meta.get('width') and meta.get('height')
-                else 'Audio only'
-            )
-            codecs = ' / '.join(str(c) for c in (meta.get('video_codec'), meta.get('audio_codec')) if c) or 'Unlisted'
-            fps_str = str(meta['fps']) if meta.get('fps') is not None else 'N/A'
-            drift_str = f"{float(meta['av_drift_ms']):.1f} ms" if meta.get('av_drift_ms') is not None else 'N/A'
-            encoder_str = str(meta.get('encoder') or 'Unlisted')
-            sampled_str = str(meta.get('sampled_frames') if meta.get('sampled_frames') is not None else 0)
-            lines.extend([
-                '### Technical Metadata',
-                '',
-                f'- **Resolution:** {resolution}',
-                f'- **Frame Rate (FPS):** {fps_str}',
-                f'- **Codecs:** {codecs}',
-                f'- **Encoder:** {encoder_str}',
-                f'- **A/V Drift:** {drift_str}',
-                f'- **Sampled Frames:** {sampled_str}',
-                '',
-            ])
+            if is_image_report:
+                resolution = (
+                    f"{meta['width']}x{meta['height']}"
+                    if meta.get('width') and meta.get('height')
+                    else 'Unlisted'
+                )
+                fmt_label = str(meta.get('format') or 'Unlisted').upper()
+                color_mode = str(meta.get('color_mode') or 'RGB')
+                exif_label = 'Present' if meta.get('exif_present') else 'Stripped / Absent'
+                camera_label = str(meta.get('camera_model') or 'Unlisted')
+                software_label = str(meta.get('ai_signature') or meta.get('software') or 'Unlisted')
+                lines.extend([
+                    '### Technical Metadata',
+                    '',
+                    f'- **Resolution:** {resolution}',
+                    f'- **Format:** {fmt_label}',
+                    f'- **Color Mode:** {color_mode}',
+                    f'- **Camera:** {camera_label}',
+                    f'- **EXIF Metadata:** {exif_label}',
+                    f'- **Software / Provenance:** {software_label}',
+                ])
+                if meta.get('capture_date'):
+                    lines.append(f"- **Capture Date:** {meta['capture_date']}")
+                lines.append('')
+            else:
+                resolution = (
+                    f"{meta['width']}x{meta['height']}"
+                    if meta.get('width') and meta.get('height')
+                    else 'Audio only'
+                )
+                codecs = ' / '.join(str(c) for c in (meta.get('video_codec'), meta.get('audio_codec')) if c) or 'Unlisted'
+                fps_str = str(meta['fps']) if meta.get('fps') is not None else 'N/A'
+                drift_str = f"{float(meta['av_drift_ms']):.1f} ms" if meta.get('av_drift_ms') is not None else 'N/A'
+                encoder_str = str(meta.get('encoder') or 'Unlisted')
+                sampled_str = str(meta.get('sampled_frames') if meta.get('sampled_frames') is not None else 0)
+                lines.extend([
+                    '### Technical Metadata',
+                    '',
+                    f'- **Resolution:** {resolution}',
+                    f'- **Frame Rate (FPS):** {fps_str}',
+                    f'- **Codecs:** {codecs}',
+                    f'- **Encoder:** {encoder_str}',
+                    f'- **A/V Drift:** {drift_str}',
+                    f'- **Sampled Frames:** {sampled_str}',
+                    '',
+                ])
         signals = forensics.get('signals') or []
         if isinstance(signals, list) and signals:
             lines.extend(['### Forensic Signals', ''])
@@ -390,7 +436,12 @@ def render_markdown_report(investigation: dict[str, Any], **kwargs: Any) -> byte
     lines.extend(['## Assertions & Evidence', ''])
     assertions = report.get('assertions') or []
     if not assertions:
-        lines.extend(['_No extracted assertions recorded._', ''])
+        empty_note = (
+            '_Forensics-only image inspection (no accompanying textual claim submitted for web verification)._'
+            if report['input_type'] == 'IMAGE'
+            else '_No extracted assertions recorded._'
+        )
+        lines.extend([empty_note, ''])
     for assertion in assertions:
         sb = assertion['stance_breakdown']
         entities = ', '.join(assertion['entities']) or 'None detected'
@@ -596,24 +647,46 @@ def render_pdf_report(investigation: dict[str, Any], **kwargs: Any) -> bytes:
             pdf.ln(1)
 
         meta = forensics.get('metadata') or {}
+        is_image_report = (
+            forensics.get('media_type') == 'image'
+            or (isinstance(meta, dict) and meta.get('media_type') == 'image')
+            or report['input_type'] == 'IMAGE'
+        )
         if isinstance(meta, dict):
-            resolution = (
-                f"{meta['width']}x{meta['height']}"
-                if meta.get('width') and meta.get('height')
-                else 'Audio only'
-            )
-            codecs = ' / '.join(str(c) for c in (meta.get('video_codec'), meta.get('audio_codec')) if c) or 'Unlisted'
-            fps_str = str(meta['fps']) if meta.get('fps') is not None else 'N/A'
-            drift_str = f"{float(meta['av_drift_ms']):.1f} ms" if meta.get('av_drift_ms') is not None else 'N/A'
-            encoder_str = str(meta.get('encoder') or 'Unlisted')
-            sampled_str = str(meta.get('sampled_frames') if meta.get('sampled_frames') is not None else 0)
             pdf.set_font('Helvetica', 'B', 9)
             pdf.set_text_color(55, 78, 68)
-            pdf.write_wrapped(
-                f'Resolution: {resolution}  |  FPS: {fps_str}  |  Codecs: {codecs}  |  '
-                f'Encoder: {encoder_str}  |  A/V Drift: {drift_str}  |  Frames: {sampled_str}',
-                h=5,
-            )
+            if is_image_report:
+                resolution = (
+                    f"{meta['width']}x{meta['height']}"
+                    if meta.get('width') and meta.get('height')
+                    else 'Unlisted'
+                )
+                fmt_label = str(meta.get('format') or 'Unlisted').upper()
+                color_mode = str(meta.get('color_mode') or 'RGB')
+                exif_label = 'Present' if meta.get('exif_present') else 'Stripped / Absent'
+                camera_label = str(meta.get('camera_model') or 'Unlisted')
+                software_label = str(meta.get('ai_signature') or meta.get('software') or 'Unlisted')
+                pdf.write_wrapped(
+                    f'Resolution: {resolution}  |  Format: {fmt_label}  |  Color Mode: {color_mode}  |  '
+                    f'Camera: {camera_label}  |  EXIF: {exif_label}  |  Software: {software_label}',
+                    h=5,
+                )
+            else:
+                resolution = (
+                    f"{meta['width']}x{meta['height']}"
+                    if meta.get('width') and meta.get('height')
+                    else 'Audio only'
+                )
+                codecs = ' / '.join(str(c) for c in (meta.get('video_codec'), meta.get('audio_codec')) if c) or 'Unlisted'
+                fps_str = str(meta['fps']) if meta.get('fps') is not None else 'N/A'
+                drift_str = f"{float(meta['av_drift_ms']):.1f} ms" if meta.get('av_drift_ms') is not None else 'N/A'
+                encoder_str = str(meta.get('encoder') or 'Unlisted')
+                sampled_str = str(meta.get('sampled_frames') if meta.get('sampled_frames') is not None else 0)
+                pdf.write_wrapped(
+                    f'Resolution: {resolution}  |  FPS: {fps_str}  |  Codecs: {codecs}  |  '
+                    f'Encoder: {encoder_str}  |  A/V Drift: {drift_str}  |  Frames: {sampled_str}',
+                    h=5,
+                )
             pdf.ln(1)
 
         signals = forensics.get('signals') or []
@@ -662,7 +735,12 @@ def render_pdf_report(investigation: dict[str, Any], **kwargs: Any) -> bytes:
     if not assertions:
         pdf.set_font('Helvetica', 'I', 9.5)
         pdf.set_text_color(85, 100, 92)
-        pdf.write_wrapped('No extracted assertions recorded.')
+        empty_pdf_note = (
+            'Forensics-only image inspection (no accompanying textual claim submitted for web verification).'
+            if report['input_type'] == 'IMAGE'
+            else 'No extracted assertions recorded.'
+        )
+        pdf.write_wrapped(empty_pdf_note)
 
     for assertion in assertions:
         pdf.ln(1.5)

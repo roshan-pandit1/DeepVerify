@@ -18,7 +18,7 @@ from fastapi import HTTPException
 import numpy as np
 
 from .extraction import extract
-from .media_forensics import analyze_media_forensics
+from .media_forensics import ALLOWED_IMAGE_EXTENSIONS, analyze_image_forensics, analyze_media_forensics, max_image_bytes
 
 CHUNK_BYTES = 64 * 1024
 ALLOWED_EXTENSIONS = frozenset({'.mp4', '.mov', '.webm', '.mkv', '.mp3', '.wav', '.m4a'})
@@ -105,7 +105,26 @@ def validate_media_filename(filename: str | None) -> tuple[str, str]:
     return safe_name[:200], suffix
 
 
-async def stream_upload_to_path(upload: Any, destination: Path, max_bytes: int) -> int:
+def validate_image_filename(filename: str | None) -> tuple[str, str]:
+    raw_name = (filename or '').strip()
+    safe_name = Path(raw_name.replace('\\', '/')).name
+    suffix = Path(safe_name).suffix.lower()
+    if not safe_name or suffix not in ALLOWED_IMAGE_EXTENSIONS:
+        allowed = ', '.join(sorted(ALLOWED_IMAGE_EXTENSIONS))
+        raise HTTPException(
+            422,
+            f'Unsupported image file type. Upload a local image with one of these extensions: {allowed}.',
+        )
+    return safe_name[:200], suffix
+
+
+async def stream_upload_to_path(
+    upload: Any,
+    destination: Path,
+    max_bytes: int,
+    *,
+    media_label: str = 'media',
+) -> int:
     if max_bytes <= 0:
         raise ValueError('max_bytes must be positive.')
     total = 0
@@ -122,7 +141,7 @@ async def stream_upload_to_path(upload: Any, destination: Path, max_bytes: int) 
                     mb_display = max_bytes / (1024 * 1024)
                     raise HTTPException(
                         413,
-                        f'Uploaded media exceeds the {mb_display:g} MB file size limit.',
+                        f'Uploaded {media_label} exceeds the {mb_display:g} MB file size limit.',
                     )
                 handle.write(chunk)
     finally:
@@ -132,8 +151,44 @@ async def stream_upload_to_path(upload: Any, destination: Path, max_bytes: int) 
             if hasattr(result, '__await__'):
                 await result
     if total == 0:
-        raise HTTPException(422, 'Uploaded media file is empty.')
+        raise HTTPException(422, f'Uploaded {media_label} file is empty.')
     return total
+
+
+async def inspect_uploaded_image(
+    upload: Any,
+    *,
+    max_bytes: int | None = None,
+    temp_root: Path | None = None,
+) -> dict[str, Any]:
+    try:
+        display_name, suffix = validate_image_filename(getattr(upload, 'filename', None))
+    except BaseException:
+        close_fn = getattr(upload, 'close', None)
+        if callable(close_fn):
+            res = close_fn()
+            if hasattr(res, '__await__'):
+                await res
+        raise
+
+    limit_bytes = max_bytes if max_bytes is not None else max_image_bytes()
+    if temp_root is not None:
+        temp_root.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.mkdtemp(prefix='deepverify-image-', dir=str(temp_root) if temp_root else None))
+    try:
+        input_path = temp_dir / f'upload{suffix}'
+        await stream_upload_to_path(upload, input_path, limit_bytes, media_label='image')
+        try:
+            forensics_report = await anyio.to_thread.run_sync(
+                analyze_image_forensics,
+                input_path,
+                display_name,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {'filename': display_name, 'forensics': forensics_report}
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def extract_wav_audio(

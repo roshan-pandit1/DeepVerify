@@ -4,11 +4,14 @@ import anyio
 from starlette.responses import JSONResponse
 
 from . import controls
+from .media_forensics import max_image_bytes
 from .video_transcribe import max_video_bytes
 
 VIDEO_ROUTE_PATH = '/api/investigations/video'
+IMAGE_ROUTE_PATH = '/api/investigations/image'
 VIDEO_MULTIPART_OVERHEAD_BYTES = 64 * 1024
 VIDEO_REQUEST_TIMEOUT_SECONDS = 180
+IMAGE_REQUEST_TIMEOUT_SECONDS = 60
 
 
 class WorkspaceBoundary:
@@ -18,10 +21,10 @@ class WorkspaceBoundary:
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http':
             return await self.app(scope, receive, send)
-        is_video_upload = (
-            scope.get('method') == 'POST'
-            and scope.get('path', '').rstrip('/') == VIDEO_ROUTE_PATH
-        )
+        route_path = scope.get('path', '').rstrip('/')
+        is_video_upload = scope.get('method') == 'POST' and route_path == VIDEO_ROUTE_PATH
+        is_image_upload = scope.get('method') == 'POST' and route_path == IMAGE_ROUTE_PATH
+        is_media_upload = is_video_upload or is_image_upload
         lease = None
         response_started = False
 
@@ -33,7 +36,8 @@ class WorkspaceBoundary:
 
         try:
             controls.authorize_scope(scope)
-            lease_duration = VIDEO_REQUEST_TIMEOUT_SECONDS + 30 if is_video_upload else 120
+            upload_timeout = VIDEO_REQUEST_TIMEOUT_SECONDS if is_video_upload else IMAGE_REQUEST_TIMEOUT_SECONDS
+            lease_duration = upload_timeout + 30 if is_media_upload else 120
             lease, limits = await anyio.to_thread.run_sync(controls.admit_request, lease_duration)
             headers = dict(scope.get('headers', []))
             try:
@@ -43,16 +47,17 @@ class WorkspaceBoundary:
             except ValueError:
                 raise controls.LimitExceeded('Invalid Content-Length.', 400) from None
 
-            if is_video_upload:
+            if is_media_upload:
+                media_noun = 'media' if is_video_upload else 'image'
                 try:
-                    media_limit = max_video_bytes()
+                    media_limit = max_video_bytes() if is_video_upload else max_image_bytes()
                 except ValueError as exc:
                     raise controls.LimitExceeded(str(exc), 500) from None
                 envelope_limit = media_limit + VIDEO_MULTIPART_OVERHEAD_BYTES
                 if length > envelope_limit:
                     mb_display = media_limit / (1024 * 1024)
                     raise controls.LimitExceeded(
-                        f'Uploaded media exceeds the {mb_display:g} MB file size limit.',
+                        f'Uploaded {media_noun} exceeds the {mb_display:g} MB file size limit.',
                         413,
                     )
                 received = 0
@@ -67,14 +72,14 @@ class WorkspaceBoundary:
                     if received > envelope_limit:
                         mb_display = media_limit / (1024 * 1024)
                         raise controls.LimitExceeded(
-                            f'Uploaded media exceeds the {mb_display:g} MB file size limit.',
+                            f'Uploaded {media_noun} exceeds the {mb_display:g} MB file size limit.',
                             413,
                         )
                     return message
 
                 await asyncio.wait_for(
                     self.app(scope, streaming_receive, tracked_send),
-                    VIDEO_REQUEST_TIMEOUT_SECONDS,
+                    upload_timeout,
                 )
             else:
                 if length > limits['request_bytes']:
