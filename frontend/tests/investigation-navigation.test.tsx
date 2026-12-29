@@ -526,6 +526,9 @@ describe("production workspace defaults and clean UI", () => {
     const warningBanner = screen.getByTestId("transcript-quality-warning");
     expect(warningBanner.textContent).toContain("Review transcript before searching:");
     expect(warningBanner.textContent).toContain("Detected non-English audio ('HI')");
+    // When quality_note already mentions translate/model remediation, do not repeat the static hint twice
+    expect(warningBanner.textContent?.match(/translate/gi)?.length).toBe(1);
+    expect(warningBanner.textContent).not.toContain("WHISPER_MODEL=small");
     expect(screen.getByText(/Language: HI \(54%\)/)).toBeTruthy();
 
     const relatedBtn = screen.getByRole("button", { name: /84% match/ });

@@ -984,15 +984,24 @@ export default function InvestigationWorkspace() {
                   current.low_confidence ?? current.transcript_quality?.low_confidence,
                 );
                 const qualityNote = current.quality_note ?? current.transcript_quality?.quality_note ?? null;
+                const hasRemediationGuidance = Boolean(
+                  qualityNote && /translate|whisper_model/i.test(qualityNote),
+                );
                 return (
                   <>
                     {isLowConfidence && (
                       <div className={styles.warning} data-testid="transcript-quality-warning">
                         <strong>Review transcript before searching:</strong>{" "}
                         {qualityNote || "Low-confidence or non-English audio detected."}{" "}
-                        Verify or edit the extracted assertions below, or re-upload with{" "}
-                        <strong>Translate non-English speech to English</strong> / a larger Whisper model (
-                        <code>WHISPER_MODEL=small</code>).
+                        {hasRemediationGuidance ? (
+                          "Verify or edit the extracted assertions below before searching."
+                        ) : (
+                          <>
+                            Verify or edit the extracted assertions below, or re-upload with{" "}
+                            <strong>Translate non-English speech to English</strong> / a larger Whisper model (
+                            <code>WHISPER_MODEL=small</code>).
+                          </>
+                        )}
                       </div>
                     )}
                     <details className={styles.transcriptBox} open={current.stage === "draft"}>
